@@ -6,6 +6,7 @@ import { healthRoutes } from "./routes/health.js";
 import { authRoutes } from "./routes/auth.js";
 import { ingestRoutes } from "./routes/ingest.js";
 import { meRoutes } from "./routes/me.js";
+import { noiseRoutes } from "./routes/noise.js";
 import { publicRoutes } from "./routes/public.js";
 import { registryRoutes } from "./routes/registry.js";
 
@@ -36,6 +37,7 @@ export function buildServer(): FastifyInstance {
   app.register(ingestRoutes);
   app.register(meRoutes);
   app.register(registryRoutes);
+  app.register(noiseRoutes);
   app.register(publicRoutes);
 
   return app;
