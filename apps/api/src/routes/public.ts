@@ -87,8 +87,15 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
 
     const { rows } = await pool.query(
       `SELECT id, name, node_type, lat, lon, last_heard, source
-         FROM repeaters
-        WHERE lat IS NOT NULL AND lon IS NOT NULL
+         FROM (
+           SELECT DISTINCT ON (id) id, name, node_type, lat, lon, last_heard, source
+             FROM repeaters
+            WHERE visibility = 'public'
+              AND node_type = 'repeater'
+              AND lat IS NOT NULL
+              AND lon IS NOT NULL
+            ORDER BY id, last_heard DESC NULLS LAST
+         ) latest
         ORDER BY last_heard DESC NULLS LAST
         LIMIT $1`,
       [parsed.data.limit],
@@ -114,18 +121,24 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
     let summary = await pool.query(
       `SELECT id, name, node_type, lat, lon, last_heard, source
          FROM repeaters
-        WHERE id = $1`,
+        WHERE id = $1
+          AND visibility = 'public'
+          AND node_type = 'repeater'
+        ORDER BY last_heard DESC NULLS LAST
+        LIMIT 1`,
       [id],
     );
 
-    // A short path hash is a prefix of the full public key. Only resolve it
-    // when exactly one registry entry matches; otherwise report the ambiguity
-    // instead of inventing a repeater.
+    // A path hash is the first bytes of the public key, so a short hash is a
+    // prefix. Only resolve it when exactly one published repeater matches;
+    // otherwise report the ambiguity instead of inventing a repeater.
     if (!summary.rows[0] && id.length < 64) {
-      const candidates = await pool.query(
-        `SELECT id, name, node_type, lat, lon, last_heard, source
+      const candidates = await pool.query<{ id: string }>(
+        `SELECT DISTINCT id
            FROM repeaters
           WHERE id LIKE $1 || '%'
+            AND visibility = 'public'
+            AND node_type = 'repeater'
           LIMIT 2`,
         [id],
       );
@@ -135,16 +148,24 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
           candidates: candidates.rows.map((row) => row.id),
         });
       }
-      summary = candidates;
+      if (candidates.rows[0]) {
+        summary = await pool.query(
+          `SELECT id, name, node_type, lat, lon, last_heard, source
+             FROM repeaters
+            WHERE id = $1
+              AND visibility = 'public'
+              AND node_type = 'repeater'
+            ORDER BY last_heard DESC NULLS LAST
+            LIMIT 1`,
+          [candidates.rows[0].id],
+        );
+      }
     }
 
     if (!summary.rows[0]) {
       return reply.code(404).send({ error: { code: "not_found" } });
     }
 
-    // Path hashes are derived from the public key, not a prefix of it, so a
-    // registry entry cannot be joined to observations until the resolver
-    // stores path_hash. V1 returns the node itself; cells arrive in P2.
     return { repeater: summary.rows[0], cells: [] };
   });
 
