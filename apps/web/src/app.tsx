@@ -8,6 +8,7 @@ import { isPhone, watchGps, type Fix } from "./lib/gps.js";
 import { acknowledge, count, enqueue, pending, retryLater } from "./lib/queue.js";
 import type { Transport } from "./lib/transport.js";
 import {
+  clearContacts,
   clearSession,
   finalizeSession,
   getSession,
@@ -17,6 +18,7 @@ import {
   logout,
   postNoise,
   SESSION_STORAGE_KEY,
+  setShareInfrastructure,
   syncContacts,
   upload,
   UploadError,
@@ -38,6 +40,7 @@ const EMPTY: Counters = { frames: 0, queued: 0, sent: 0, dropped: 0, lastError: 
 const MAX_FIX_AGE_MS = 5_000;
 const MAX_FIX_ACCURACY_M = 100;
 const UPLOAD_INTERVAL_MS = 5_000;
+const SHARE_KEY = "coredrive.shareRepeaters";
 
 export function App() {
   const [username, setUsername] = useState<string | null>(() => getUsername());
@@ -53,6 +56,9 @@ export function App() {
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [zeroTx, setZeroTx] = useState<{ before: number; after: number; delta: number } | null>(null);
+  const [shareRepeaters, setShareRepeaters] = useState(
+    () => localStorage.getItem(SHARE_KEY) === "1",
+  );
 
   const transport = useRef<Transport | null>(null);
   const client = useRef<CompanionClient | null>(null);
@@ -65,6 +71,7 @@ export function App() {
   const pendingConnect = useRef<symbol | null>(null);
   const flushing = useRef(false);
   const noiseBusy = useRef(false);
+  const shareRef = useRef(shareRepeaters);
 
   useEffect(() => {
     const watch = watchGps(
@@ -355,13 +362,32 @@ export function App() {
 
   function syncRadioContacts(radio: CompanionClient): void {
     const token = getToken();
-    if (!token) return;
+    // Absence of consent means the address book never leaves the phone.
+    if (!token || !shareRef.current) return;
     void radio
       .contacts()
-      .then((contacts) => syncContacts(contacts, token))
+      .then((contacts) => syncContacts(contacts.filter((contact) => contact.nodeType === 2), token))
       .catch(() => {
         // Contacts are a bonus; the session still records raw frames.
       });
+  }
+
+  async function toggleShareRepeaters(next: boolean): Promise<void> {
+    setShareRepeaters(next);
+    shareRef.current = next;
+    localStorage.setItem(SHARE_KEY, next ? "1" : "0");
+    const token = getToken();
+    if (!token) return;
+    try {
+      await setShareInfrastructure(next, token);
+      if (!next) {
+        await clearContacts(token);
+      } else if (client.current) {
+        syncRadioContacts(client.current);
+      }
+    } catch (toggleError) {
+      setError(toggleError instanceof Error ? toggleError.message : "Could not update sharing");
+    }
   }
 
   async function connectRadio(showAll = false) {
@@ -575,6 +601,18 @@ export function App() {
           <p className="lede">
             Turn on your MeshCore companion and bring it close. CoreDrive only listens; nothing is
             transmitted.
+          </p>
+          <label className="meta" style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={shareRepeaters}
+              onChange={(event) => void toggleShareRepeaters(event.target.checked)}
+            />
+            Share repeater locations on the public map
+          </label>
+          <p className="meta">
+            Off by default. Only repeater contacts are sent; chat, room and sensor contacts never
+            leave the phone.
           </p>
           {!connected ? (
             <>
