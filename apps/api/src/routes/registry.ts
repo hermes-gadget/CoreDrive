@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authenticate } from "../auth/authenticate.js";
 import { pool } from "../db/pool.js";
+import { repeaterContacts } from "../domain/privacy.js";
 
 const NODE_TYPES: Record<number, string> = {
   1: "chat",
@@ -52,10 +53,27 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
 
       const client = await pool.connect();
       try {
+        // A radio address book contains people, rooms and sensors. Only
+        // repeaters are infrastructure, and even those are published only
+        // after the account explicitly opts in.
+        const infrastructure = repeaterContacts(parsed.data.contacts);
+        const skipped = parsed.data.contacts.length - infrastructure.length;
+        if (infrastructure.length === 0) {
+          return reply.code(202).send({ accepted: 0, skipped });
+        }
+
+        const optIn = await client.query<{ share_infrastructure: boolean }>(
+          "SELECT share_infrastructure FROM users WHERE id = $1",
+          [request.auth!.userId],
+        );
+        if (!optIn.rows[0]?.share_infrastructure) {
+          return reply.code(403).send({ error: { code: "opt_in_required" } });
+        }
+
         await client.query("BEGIN");
         let accepted = 0;
 
-        for (const contact of parsed.data.contacts) {
+        for (const contact of infrastructure) {
           const pubkey = contact.pubkey.toLowerCase();
           const lat = contact.lat ?? null;
           const lon = contact.lon ?? null;
@@ -72,10 +90,12 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
 
           const result = await client.query(
             `INSERT INTO repeaters (
-                id, public_key, name, node_type, lat, lon, first_heard, last_heard,
-                ambiguous, source, out_path, out_path_len, updated_at
-             ) VALUES ($1, $1, $2, $3, $4, $5, $6, $6, false, 'contact', $7, $8, now())
-             ON CONFLICT (id) DO UPDATE
+                owner_id, id, public_key, name, node_type, lat, lon, first_heard,
+                last_heard, ambiguous, source, out_path, out_path_len, visibility,
+                updated_at
+             ) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $7, false, 'contact', $8, $9,
+                       'public', now())
+             ON CONFLICT (owner_id, id) DO UPDATE
                SET name = COALESCE(EXCLUDED.name, repeaters.name),
                    node_type = COALESCE(EXCLUDED.node_type, repeaters.node_type),
                    lat = COALESCE(EXCLUDED.lat, repeaters.lat),
@@ -83,10 +103,12 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
                    first_heard = LEAST(repeaters.first_heard, EXCLUDED.first_heard),
                    last_heard = GREATEST(repeaters.last_heard, EXCLUDED.last_heard),
                    source = COALESCE(repeaters.source, 'contact'),
+                   visibility = 'public',
                    out_path = COALESCE(EXCLUDED.out_path, repeaters.out_path),
                    out_path_len = COALESCE(EXCLUDED.out_path_len, repeaters.out_path_len),
                    updated_at = now()`,
             [
+              request.auth!.userId,
               pubkey,
               contact.name ?? null,
               NODE_TYPES[contact.nodeType] ?? null,
@@ -101,7 +123,7 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
         }
 
         await client.query("COMMIT");
-        return reply.code(202).send({ accepted, contacts: parsed.data.contacts.length });
+        return reply.code(202).send({ accepted, skipped });
       } catch (error) {
         await client.query("ROLLBACK");
         request.log.error(error);
@@ -109,6 +131,19 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
       } finally {
         client.release();
       }
+    },
+  );
+
+  // Withdraw everything this account has published.
+  app.delete(
+    "/api/v1/registry/contacts",
+    { preHandler: authenticate, config: { rateLimit: { max: 6, timeWindow: "1 minute" } } },
+    async (request, reply) => {
+      if (!pool) return reply.code(503).send({ error: { code: "unavailable" } });
+      const result = await pool.query("DELETE FROM repeaters WHERE owner_id = $1", [
+        request.auth!.userId,
+      ]);
+      return { deleted: result.rowCount ?? 0 };
     },
   );
 }

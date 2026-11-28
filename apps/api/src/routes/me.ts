@@ -4,8 +4,10 @@ import { z } from "zod";
 import { pool } from "../db/pool.js";
 import { authenticate } from "../auth/authenticate.js";
 import { generateApiKey, hashApiKey, keyPrefix } from "../auth/apiKeys.js";
+import { USER_DATA_DELETIONS } from "../domain/userData.js";
 
 const keySchema = z.object({ label: z.string().max(64).optional() });
+const settingsSchema = z.object({ shareInfrastructure: z.boolean() });
 
 export async function meRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/v1/me", { preHandler: authenticate }, async (request, reply) => {
@@ -16,14 +18,43 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
       `SELECT
          (SELECT count(*)::int FROM sessions WHERE user_id = $1) AS sessions,
          (SELECT count(*)::int FROM observations WHERE user_id = $1) AS observations,
-         (SELECT max(time) FROM observations WHERE user_id = $1) AS last_observation`,
+         (SELECT max(time) FROM observations WHERE user_id = $1) AS last_observation,
+         (SELECT share_infrastructure FROM users WHERE id = $1) AS share_infrastructure`,
       [auth.userId],
     );
 
     return {
       user: { username: auth.username },
-      counts: rows[0],
+      counts: {
+        sessions: rows[0].sessions,
+        observations: rows[0].observations,
+        last_observation: rows[0].last_observation,
+      },
+      settings: { shareInfrastructure: rows[0].share_infrastructure ?? false },
     };
+  });
+
+  app.patch("/api/v1/me/settings", { preHandler: authenticate }, async (request, reply) => {
+    const auth = request.auth!;
+    if (!pool) return reply.code(503).send({ error: { code: "unavailable" } });
+
+    const parsed = settingsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: { code: "invalid_payload" } });
+    }
+
+    await pool.query("UPDATE users SET share_infrastructure = $2 WHERE id = $1", [
+      auth.userId,
+      parsed.data.shareInfrastructure,
+    ]);
+
+    // Turning the opt-in off must remove what was published, not just stop
+    // future uploads.
+    if (!parsed.data.shareInfrastructure) {
+      await pool.query("DELETE FROM repeaters WHERE owner_id = $1", [auth.userId]);
+    }
+
+    return { settings: { shareInfrastructure: parsed.data.shareInfrastructure } };
   });
 
   app.get("/api/v1/me/sessions", { preHandler: authenticate }, async (request, reply) => {
@@ -194,36 +225,23 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
         "UPDATE users SET data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1",
         [auth.userId],
       );
-      const observations = await client.query(
-        "DELETE FROM observations WHERE user_id = $1",
-        [auth.userId],
-      );
-      const sessions = await client.query("DELETE FROM sessions WHERE user_id = $1", [auth.userId]);
-      const queued = await client.query("DELETE FROM ingest_outbox WHERE username = $1", [
-        auth.username,
-      ]);
+      const deleted: Record<string, number> = {};
+      for (const item of USER_DATA_DELETIONS) {
+        const value = item.column === "username" ? auth.username : auth.userId;
+        const result = await client.query(
+          `DELETE FROM ${item.table} WHERE ${item.column} = $1`,
+          [value],
+        );
+        deleted[item.key] = result.rowCount ?? 0;
+      }
       await client.query(
         `INSERT INTO audit_log (username, action, detail, ip)
          VALUES ($1, 'delete_own_data', $2, $3)`,
-        [
-          auth.username,
-          {
-            observations: observations.rowCount,
-            sessions: sessions.rowCount,
-            queued: queued.rowCount,
-          },
-          request.ip,
-        ],
+        [auth.username, deleted, request.ip],
       );
       await client.query("COMMIT");
 
-      return {
-        deleted: {
-          observations: observations.rowCount ?? 0,
-          sessions: sessions.rowCount ?? 0,
-          queued: queued.rowCount ?? 0,
-        },
-      };
+      return { deleted };
     } catch (error) {
       await client.query("ROLLBACK");
       request.log.error(error);
