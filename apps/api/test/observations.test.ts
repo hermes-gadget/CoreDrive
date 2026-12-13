@@ -143,3 +143,6 @@ describe("dedupeKey", () => {
     );
   });
 });
+it("rejects a path exceeding the radio byte budget", () => {
+  expect(normaliseObservation({ ...base, hops: 33, path: Array(33).fill("1234") }).ok).toBe(false);
+});
