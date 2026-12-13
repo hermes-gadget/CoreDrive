@@ -55,3 +55,19 @@ it.each([undefined, 0, 1])("refuses legacy or stale capture generation %s after 
     expect(statements()).not.toMatch(/INSERT INTO (sessions|noise_samples|ingest_outbox)/);
   }
 });
+it("locks consent before sync and rolls back withdrawal if removal fails", async () => {
+  setup();
+  const denied = await app.inject({ method: "POST", url: "/api/v1/registry/contacts",
+    payload: { contacts: [{ pubkey: "ab".repeat(32), nodeType: 2 }] } });
+  expect(denied.statusCode).toBe(403);
+  expect(statements()).toMatch(/BEGIN[\s\S]*SELECT share_infrastructure.*FOR UPDATE[\s\S]*ROLLBACK/);
+  setup();
+  query.mockImplementation(async sql => {
+    if (sql.includes("DELETE FROM repeaters")) throw new Error("failed withdrawal");
+    return { rows: [{}], rowCount: 1 };
+  });
+  const failed = await app.inject({ method: "PATCH", url: "/api/v1/me/settings",
+    payload: { shareInfrastructure: false } });
+  expect(failed.statusCode).toBe(500);
+  expect(statements()).toMatch(/BEGIN[\s\S]*UPDATE users[\s\S]*DELETE FROM repeaters[\s\S]*ROLLBACK/);
+});

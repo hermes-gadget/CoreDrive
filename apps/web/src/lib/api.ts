@@ -106,16 +106,9 @@ export async function setShareInfrastructure(share: boolean, token: string): Pro
     body: JSON.stringify({ shareInfrastructure: share }),
     signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw new UploadError(`Settings failed (${response.status})`, response.status);
-}
-
-export async function clearContacts(token: string): Promise<void> {
-  const response = await fetch("/api/v1/registry/contacts", {
-    method: "DELETE",
-    headers: { authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new UploadError(`Contact removal failed (${response.status})`, response.status);
+  if (!response.ok || (await response.json()).settings?.shareInfrastructure !== share) {
+    throw new UploadError(`Settings not confirmed (${response.status})`, response.status);
+  }
 }
 
 export class UploadError extends Error {

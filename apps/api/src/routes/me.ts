@@ -6,6 +6,7 @@ import { z } from "zod";
 import { pool } from "../db/pool.js";
 import { authenticate } from "../auth/authenticate.js";
 import { generateApiKey, hashApiKey, keyPrefix } from "../auth/apiKeys.js";
+import { changeSharing } from "../domain/privacy.js";
 import { USER_DATA_DELETIONS } from "../domain/userData.js";
 
 const keySchema = z.object({ label: z.string().max(64).optional() });
@@ -47,17 +48,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({ error: { code: "invalid_payload" } });
     }
 
-    await pool.query("UPDATE users SET share_infrastructure = $2 WHERE id = $1", [
-      auth.userId,
-      parsed.data.shareInfrastructure,
-    ]);
-
-    // Turning the opt-in off must remove what was published, not just stop
-    // future uploads.
-    if (!parsed.data.shareInfrastructure) {
-      await pool.query("DELETE FROM repeaters WHERE owner_id = $1", [auth.userId]);
-    }
-
+    await changeSharing(pool, auth.userId, parsed.data.shareInfrastructure);
     return { settings: { shareInfrastructure: parsed.data.shareInfrastructure } };
   });
 
@@ -217,7 +208,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
     try {
       await client.query("BEGIN");
       const updated = await client.query(
-        "UPDATE users SET data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1 RETURNING data_generation",
+        "UPDATE users SET share_infrastructure = false, data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1 RETURNING data_generation",
         [auth.userId],
       );
       const deleted: Record<string, number> = {};

@@ -9,7 +9,6 @@ import { reconcile, type Drive, closeDrive, closing, closed, settle, count, enqu
 import type { Transport } from "./lib/transport.js";
 import {
   accountState,
-  clearContacts,
   clearSession,
   finalizeSession,
   getSession,
@@ -44,7 +43,6 @@ const EMPTY: Counters = { frames: 0, queued: 0, sent: 0, duplicates: 0, rejected
 const MAX_FIX_AGE_MS = 5_000;
 const MAX_FIX_ACCURACY_M = 100;
 const UPLOAD_INTERVAL_MS = 5_000;
-const SHARE_KEY = "coredrive.shareRepeaters";
 
 export function App() {
   const [username, setUsername] = useState<string | null>(() => getUsername());
@@ -60,9 +58,9 @@ export function App() {
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [zeroTx, setZeroTx] = useState<{ before: number; after: number; delta: number } | null>(null);
-  const [shareRepeaters, setShareRepeaters] = useState(
-    () => localStorage.getItem(SHARE_KEY) === "1",
-  );
+  const [shareRepeaters, setShareRepeaters] = useState(false);
+  const [savingShare, setSavingShare] = useState(false);
+  const shareRevision = useRef(0);
 
   const transport = useRef<Transport | null>(null);
   const client = useRef<CompanionClient | null>(null);
@@ -135,9 +133,14 @@ export function App() {
     if (!snapshot) return;
     const { token, username: owner } = snapshot;
     try {
+      const revision = shareRevision.current;
       const state = await accountState(token, remove);
       const discarded = await reconcile(owner, state.generation);
       if (getToken() !== token) return;
+      if (revision === shareRevision.current && revision % 2 === 0) {
+        shareRef.current = state.sharing;
+        setShareRepeaters(state.sharing);
+      }
       if (remove || discarded) setNotice(`Account data deleted. Removed ${discarded} queued observations.`);
       if (drive.current && liveRef.current && drive.current.generation < state.generation) {
         liveRef.current = ready.current = false;
@@ -163,6 +166,8 @@ export function App() {
   }, []);
   const accountToken = getToken();
   useEffect(() => {
+    shareRef.current = false;
+    setShareRepeaters(false);
     setProfile(null);
     setNotice("");
     if (!accountToken) return;
@@ -437,20 +442,26 @@ export function App() {
   }
 
   async function toggleShareRepeaters(next: boolean): Promise<void> {
-    setShareRepeaters(next);
-    shareRef.current = next;
-    localStorage.setItem(SHARE_KEY, next ? "1" : "0");
     const token = getToken();
-    if (!token) return;
+    if (!token || savingShare || profile?.token !== token) return;
+    setSavingShare(true);
+    setError(null);
+    shareRevision.current++;
+    shareRef.current = false;
+    let confirmed = false;
     try {
       await setShareInfrastructure(next, token);
-      if (!next) {
-        await clearContacts(token);
-      } else if (client.current) {
-        syncRadioContacts(client.current);
-      }
-    } catch (toggleError) {
-      setError(toggleError instanceof Error ? toggleError.message : "Could not update sharing");
+      if (token !== getToken()) return;
+      confirmed = true;
+      shareRef.current = next;
+      setShareRepeaters(next);
+      if (next && ready.current && client.current) syncRadioContacts(client.current);
+    } catch {
+      if (token === getToken()) setError("Sharing change not confirmed. Check the setting and retry.");
+    } finally {
+      shareRevision.current++;
+      setSavingShare(false);
+      if (!confirmed) void refresh();
     }
   }
 
@@ -660,6 +671,7 @@ export function App() {
           <label className="meta" style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
             <input
               type="checkbox"
+              disabled={busy || savingShare || profile?.token !== accountToken}
               checked={shareRepeaters}
               onChange={(event) => void toggleShareRepeaters(event.target.checked)}
             />
@@ -699,7 +711,7 @@ export function App() {
           )}
           {error && <p className="error">{error}</p>}
           {gpsError && <p className="error">{gpsError}</p>}
-          {!connected && !recovering && <button className="link" disabled={busy} onClick={() => {
+          {!connected && !recovering && <button className="link" disabled={busy || savingShare} onClick={() => {
             if (!window.confirm("Delete your drives, queued observations, noise samples and published repeaters? This cannot be undone.")) return;
             setBusy(true);
             void refresh(true).finally(() => setBusy(false));
