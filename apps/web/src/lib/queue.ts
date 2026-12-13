@@ -1,11 +1,12 @@
 import { openDB, type IDBPDatabase } from "idb";
-import type { Observation } from "@coredrive/protocol";
+import type { Observation, SessionInfo } from "@coredrive/protocol";
 
 export interface QueueItem {
   id: string;
   /** Account that recorded the observation. Nobody else may upload it. */
   username: string;
   sessionId: string;
+  session?: SessionInfo;
   obs: Observation;
   quarantine?: string;
   attempts: number;
@@ -14,13 +15,27 @@ export interface QueueItem {
 
 const DB_NAME = "coredrive";
 const STORE = "observations";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
+const CLOSE = "closing";
+export type Drive = SessionInfo & { id: string };
+type CloseJob = { username: string; session: Drive & { endedAt: string } };
+
+export async function closeDrive(job: CloseJob) {
+  await (await db()).put(CLOSE, job);
+}
+export async function closing(username: string): Promise<CloseJob[]> {
+  return (await (await db()).getAll(CLOSE)).filter(job => job.username === username);
+}
+export async function closed(id: string) {
+  await (await db()).delete(CLOSE, id);
+}
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
 
 function db(): Promise<IDBPDatabase> {
   dbPromise ??= openDB(DB_NAME, DB_VERSION, {
     upgrade: async (database, oldVersion, _newVersion, transaction) => {
+      if (oldVersion < 4) database.createObjectStore(CLOSE, { keyPath: "session.id" });
       if (oldVersion < 1) database.createObjectStore(STORE, { keyPath: "id" });
       if (oldVersion < 2) {
         // Rows written before the queue carried an owner cannot be attributed to

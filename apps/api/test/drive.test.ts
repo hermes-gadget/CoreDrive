@@ -31,3 +31,14 @@ it("isolates schema and semantic failures without truncating results", async () 
   expect(res.json().statuses).toEqual(["accepted", ...Array(12).fill("rejected"), "accepted"]);
   expect(statements().match(/INSERT INTO ingest_outbox/g)).toHaveLength(2);
 });
+it("closes an offline drive before its first upload and protects finalized evidence", async () => {
+  setup();
+  const res = await app.inject({ method: "POST", url: `/api/v1/sessions/${id}/finalize`,
+    payload: { device: "radio A", txAirSecsBefore: 5, txAirSecsAfter: 5 } });
+  expect(res.statusCode).toBe(200);
+  expect(statements()).toMatch(/INSERT INTO sessions/);
+  expect(statements()).toContain("sessions.ended_at IS NOT NULL");
+  setup();
+  await app.inject({ method: "POST", url: "/api/v1/ingest", payload: { session: { id }, data: [obs] } });
+  expect(statements()).toContain("sessions.ended_at IS NOT NULL");
+});

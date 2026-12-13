@@ -5,7 +5,7 @@ import { CompanionClient } from "./lib/companion.js";
 import { createTransport } from "./lib/createTransport.js";
 import { packetHash, parseFrame } from "./lib/frame.js";
 import { isPhone, watchGps, type Fix } from "./lib/gps.js";
-import { settle, count, enqueue, pending, retryLater } from "./lib/queue.js";
+import { type Drive, closeDrive, closing, closed, settle, count, enqueue, pending, retryLater } from "./lib/queue.js";
 import type { Transport } from "./lib/transport.js";
 import {
   clearContacts,
@@ -65,8 +65,8 @@ export function App() {
 
   const transport = useRef<Transport | null>(null);
   const client = useRef<CompanionClient | null>(null);
-  const txBeforeRef = useRef<number | null>(null);
-  const txAfterRef = useRef<number | null>(null);
+  const drive = useRef<Drive | null>(null);
+  const polling = useRef<Promise<unknown> | null>(null);
   const fixRef = useRef<Fix | null>(null);
   const liveRef = useRef(false);
   const sessionRef = useRef<string | null>(null);
@@ -136,6 +136,16 @@ export function App() {
 
     flushing.current = true;
     try {
+      for (const job of await closing(account)) {
+        if (getToken() !== token) return;
+        try {
+          await finalizeSession(job.session, token);
+          await closed(job.session.id);
+        } catch (err) {
+          setCounters(c => ({ ...c, lastError: err instanceof Error ? err.message : "Drive close pending" }));
+          break;
+        }
+      }
       const items = await pending(account);
       if (items.length === 0) return;
 
@@ -158,14 +168,7 @@ export function App() {
           let result;
           try {
             result = await upload(
-              {
-                id: sessionId,
-                client: "pwa",
-                appVersion: "0.1.0",
-                device: transport.current?.name ?? "companion",
-                txAirSecsBefore: txBeforeRef.current ?? undefined,
-                txAirSecsAfter: txAfterRef.current ?? undefined,
-              },
+              { ...group[0]!.session, id: sessionId },
               group.map((item) => item.obs),
               token,
               keepalive,
@@ -251,13 +254,16 @@ export function App() {
       const position = fixRef.current;
       const sessionId = sessionRef.current;
       const token = getToken();
-      if (!active || !position || !sessionId || !token || noiseBusy.current) return;
+      if (!liveRef.current || !active || !position || !sessionId || !token || noiseBusy.current) return;
       if (position.accuracy > MAX_FIX_ACCURACY_M) return;
       if (Date.now() - position.time > MAX_FIX_AGE_MS) return;
 
       noiseBusy.current = true;
       try {
-        const stats = await active.radioStats();
+        const read = active.radioStats();
+        polling.current = read;
+        const stats = await read;
+        if (!liveRef.current || sessionRef.current !== sessionId || getToken() !== token) return;
         await postNoise(
           {
             sessionId,
@@ -294,8 +300,9 @@ export function App() {
     const position = fixRef.current;
     const sessionId = sessionRef.current;
     const account = ownerRef.current;
+    const session = drive.current;
     if (!parsed) return setCounters(c => ({ ...c, invalid: c.invalid + 1 }));
-    if (!position || !sessionId || !account) return drop();
+    if (!position || !sessionId || !account || !session) return drop();
     if (getUsername() !== account) return drop();
     if (position.accuracy > MAX_FIX_ACCURACY_M) return drop();
     if (Date.now() - position.time > MAX_FIX_AGE_MS) return drop();
@@ -322,12 +329,14 @@ export function App() {
       await enqueue({
         id: crypto.randomUUID(),
         username: account,
+        session,
         sessionId,
         obs,
         attempts: 0,
         nextAttemptAt: 0,
       });
 
+      if (displayed.current !== sessionId) return;
       setCounters((current) => ({ ...current, frames: current.frames + 1 }));
     }).catch((error) => {
       setCounters((current) => ({
@@ -451,24 +460,24 @@ export function App() {
 
   async function start() {
     const active = client.current;
+    const token = getToken();
+    if (!active || !token || !connected || !username) return;
     setBusy(true);
     setError(null);
+    drive.current = null;
+    setZeroTx(null);
+    const session: Drive = { id: crypto.randomUUID(), client: "pwa", appVersion: "0.1.0",
+      startedAt: new Date().toISOString(), device: transport.current!.name };
     try {
-      if (active) {
-        const stats = await active.radioStats();
-        txBeforeRef.current = stats.txAirSecs;
-        setZeroTx(null);
-      }
+      session.txAirSecsBefore = (await active.radioStats()).txAirSecs;
     } catch {
-      // Older firmware may not expose radio stats. The session still runs, but
-      // the summary must say that zero-TX could not be verified.
-      txBeforeRef.current = null;
+      // An unavailable counter is not evidence of zero transmissions.
     } finally {
       setBusy(false);
     }
-
-    sessionRef.current = crypto.randomUUID();
-    displayed.current = sessionRef.current;
+    if (client.current !== active || token !== getToken() || !transport.current?.connected) return;
+    drive.current = session;
+    displayed.current = sessionRef.current = session.id;
     ownerRef.current = username;
     liveRef.current = true;
     setCounters(EMPTY);
@@ -477,47 +486,38 @@ export function App() {
 
   async function stop() {
     const active = client.current;
-    const endingSession = sessionRef.current;
-    const token = getToken();
+    const session = drive.current;
+    const owner = ownerRef.current;
+    if (!liveRef.current || !session || !owner) return;
     liveRef.current = false;
-
-    // Read the radio counters before releasing the link: this is the proof
-    // that the session never transmitted.
-    if (active) {
-      try {
-        const stats = await active.radioStats();
-        txAfterRef.current = stats.txAirSecs;
-        if (txBeforeRef.current !== null) {
-          setZeroTx({
-            before: txBeforeRef.current,
-            after: stats.txAirSecs,
-            delta: stats.txAirSecs - txBeforeRef.current,
-          });
-        }
-      } catch {
-        // Leave the verification state empty; the summary reports it.
+    setBusy(true);
+    const endedAt = new Date().toISOString();
+    let after: number | undefined;
+    try {
+      await polling.current?.catch(() => undefined);
+      if (active && client.current === active && transport.current?.connected) {
+        after = (await active.radioStats()).txAirSecs;
       }
-      active.disconnect();
-    }
-
-    // Persist the closing counters even when the queue has already drained and
-    // there is no final observation batch to carry them.
-    if (endingSession && token) {
-      try {
-        await finalizeSession(endingSession, txBeforeRef.current, txAfterRef.current, token);
-      } catch {
-        // The session still exists; the queue and the next session carry on.
+    } catch {
+      // Close without a verdict if the radio went away.
+    } finally {
+      active?.disconnect();
+      if (client.current === active) {
+        transport.current?.disconnect();
+        transport.current = client.current = null;
+        setConnected(false);
       }
     }
-
-    sessionRef.current = null;
-    ownerRef.current = null;
-    // Release the radio first: the queue uploader owns the backlog and keeps
-    // retrying, so a stalled upload must never hold the connection open.
-    transport.current?.disconnect();
-    client.current = null;
-    transport.current = null;
-    setConnected(false);
+    try {
+      await closeDrive({ username: owner, session: { ...session, endedAt, txAirSecsAfter: after } });
+    } catch {
+      setCounters(c => ({ ...c, lastError: "Could not save the closing record" }));
+    }
+    setBusy(false);
+    if (sessionRef.current !== session.id) return;
+    const before = session.txAirSecsBefore;
+    if (before !== undefined && after !== undefined) setZeroTx({ before, after, delta: after - before });
+    sessionRef.current = ownerRef.current = null;
     setStage("summary");
     void flush();
   }
@@ -671,7 +671,7 @@ export function App() {
           </p>
           {counters.lastError && <p className="error">{counters.lastError}</p>}
           {gpsError && <p className="error">{gpsError}</p>}
-          <button className="stop" onClick={() => void stop()}>
+          <button className="stop" disabled={busy} onClick={() => void stop()}>
             Stop
           </button>
         </section>

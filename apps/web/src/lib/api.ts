@@ -11,15 +11,7 @@ interface StoredSession {
   username: string;
 }
 
-export interface SessionInfo {
-  id?: string;
-  client: string;
-  appVersion: string;
-  device: string;
-  radioFreq?: string;
-  txAirSecsBefore?: number;
-  txAirSecsAfter?: number;
-}
+import type { SessionInfo } from "@coredrive/protocol";
 
 export interface UploadResult {
   statuses: ("accepted" | "duplicate" | "rejected")[];
@@ -31,23 +23,19 @@ export interface UploadResult {
 }
 
 export async function finalizeSession(
-  sessionId: string,
-  txAirSecsBefore: number | null,
-  txAirSecsAfter: number | null,
-  token: string,
+  session: SessionInfo & { id: string; endedAt: string }, token: string,
 ): Promise<void> {
-  await fetch(`/api/v1/sessions/${sessionId}/finalize`, {
+  const response = await fetch(`/api/v1/sessions/${session.id}/finalize`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({
-      txAirSecsBefore: txAirSecsBefore ?? undefined,
-      txAirSecsAfter: txAirSecsAfter ?? undefined,
-    }),
+    body: JSON.stringify(session),
+    signal: AbortSignal.timeout(10000),
     keepalive: true,
   });
+  if (!response.ok) throw new UploadError(`Drive close failed (${response.status})`, response.status);
 }
 
 export async function syncContacts(contacts: ContactPush[], token = getToken()): Promise<void> {

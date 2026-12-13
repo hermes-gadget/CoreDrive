@@ -25,13 +25,14 @@ export const observationSchema = z.object({
 });
 
 export const sessionInfoSchema = z.object({
+  startedAt: z.string().datetime().optional(),
   id: z.string().uuid().optional(),
   client: z.string().max(64).optional(),
   appVersion: z.string().max(64).optional(),
   device: z.string().max(128).optional(),
   radioFreq: z.string().max(64).optional(),
-  txAirSecsBefore: z.number().int().min(0).optional(),
-  txAirSecsAfter: z.number().int().min(0).optional(),
+  txAirSecsBefore: z.number().int().min(0).max(0xffffffff).optional(),
+  txAirSecsAfter: z.number().int().min(0).max(0xffffffff).optional(),
 });
 
 export const ingestRequestSchema = z.object({
