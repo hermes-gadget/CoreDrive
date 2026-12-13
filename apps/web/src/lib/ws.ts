@@ -9,7 +9,7 @@ export class WebSocketTransport implements Transport {
   private socket: WebSocket | null = null;
   private dataHandler: ((frame: Uint8Array) => void) | null = null;
   private disconnectHandler: (() => void) | null = null;
-  private reconnectHandler: (() => void) | null = null;
+  private reconnectHandler: (() => Promise<void>) | null = null;
 
   constructor(private readonly url: string) {}
 
@@ -29,7 +29,7 @@ export class WebSocketTransport implements Transport {
     this.disconnectHandler = handler;
   }
 
-  onReconnect(handler: () => void): void {
+  onReconnect(handler: () => Promise<void>): void {
     this.reconnectHandler = handler;
   }
 

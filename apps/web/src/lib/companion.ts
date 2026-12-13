@@ -39,6 +39,7 @@ const DEFAULT_TIMEOUT_MS = 5_000;
 export class CompanionClient {
   private readonly pending = new Map<number, Pending>();
   private pushHandler: ((push: PushMessage) => void) | null = null;
+  private cancelContacts: ((error: Error) => void) | null = null;
   private contactSink: ((frame: Uint8Array) => void) | null = null;
 
   constructor(private readonly transport: Transport) {
@@ -81,6 +82,7 @@ export class CompanionClient {
       }, timeoutMs);
       this.pending.set(expected, { resolve, reject, timer });
       void this.transport.write(frame).catch((error) => {
+        if (this.pending.get(expected)?.timer !== timer) return;
         clearTimeout(timer);
         this.pending.delete(expected);
         reject(error instanceof Error ? error : new Error("Radio write failed"));
@@ -132,6 +134,8 @@ export class CompanionClient {
     return new Promise<ContactPush[]>((resolve, reject) => {
       const collected: ContactPush[] = [];
       const finish = (error?: Error) => {
+        if (this.cancelContacts !== finish) return;
+        this.cancelContacts = null;
         clearTimeout(timer);
         this.contactSink = null;
         if (error) reject(error);
@@ -142,6 +146,7 @@ export class CompanionClient {
         timeoutMs,
       );
 
+      this.cancelContacts = finish;
       this.contactSink = (frame) => {
         const code = frame[0]!;
         if (code === RESP_CODE_CONTACT) {
@@ -168,6 +173,7 @@ export class CompanionClient {
       waiter.reject(new Error("Radio disconnected"));
     }
     this.pending.clear();
+    this.cancelContacts?.(new Error("Radio disconnected"));
     this.contactSink = null;
     this.pushHandler = null;
   }

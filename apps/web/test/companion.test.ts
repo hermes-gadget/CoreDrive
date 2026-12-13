@@ -140,3 +140,9 @@ describe("CompanionClient", () => {
     expect(contacts[0]!.lon).toBeCloseTo(-1.3182, 5);
   });
 });
+it("rejects streamed contacts immediately on link loss", async () => {
+  const radio = new CompanionClient(new FakeTransport());
+  const pending = radio.contacts(undefined, 30);
+  radio.disconnect();
+  await expect(pending).rejects.toThrow(/disconnected/);
+});

@@ -71,7 +71,8 @@ export function App() {
   const liveRef = useRef(false);
   const sessionRef = useRef<string | null>(null);
   const ownerRef = useRef<string | null>(null);
-  const pendingConnect = useRef<symbol | null>(null);
+  const ready = useRef(false);
+  const [recovering, setRecovering] = useState(false);
   const displayed = useRef<string | null>(null);
   const flushing = useRef(false);
   const noiseBusy = useRef(false);
@@ -98,12 +99,12 @@ export function App() {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== SESSION_STORAGE_KEY) return;
       const next = getUsername();
-      if (next === username && !liveRef.current) return;
+      setBusy(false);
 
       liveRef.current = false;
       sessionRef.current = null;
       ownerRef.current = null;
-      pendingConnect.current = null;
+      ready.current = false; setRecovering(false);
       client.current?.disconnect();
       transport.current?.disconnect();
       client.current = null;
@@ -186,7 +187,7 @@ export function App() {
               liveRef.current = false;
               sessionRef.current = null;
               ownerRef.current = null;
-              pendingConnect.current = null;
+              ready.current = false; setRecovering(false);
               client.current?.disconnect();
               transport.current?.disconnect();
               client.current = null;
@@ -254,7 +255,7 @@ export function App() {
       const position = fixRef.current;
       const sessionId = sessionRef.current;
       const token = getToken();
-      if (!liveRef.current || !active || !position || !sessionId || !token || noiseBusy.current) return;
+      if (!ready.current || !liveRef.current || !active || !position || !sessionId || !token || noiseBusy.current) return;
       if (position.accuracy > MAX_FIX_ACCURACY_M) return;
       if (Date.now() - position.time > MAX_FIX_AGE_MS) return;
 
@@ -368,7 +369,11 @@ export function App() {
     if (!token || !shareRef.current) return;
     void radio
       .contacts()
-      .then((contacts) => syncContacts(contacts.filter((contact) => contact.nodeType === 2), token))
+      .then((contacts) => {
+        if (client.current === radio && getToken() === token && shareRef.current) {
+          return syncContacts(contacts.filter((contact) => contact.nodeType === 2), token);
+        }
+      })
       .catch(() => {
         // Contacts are a bonus; the session still records raw frames.
       });
@@ -395,66 +400,60 @@ export function App() {
   async function connectRadio(showAll = false) {
     setBusy(true);
     setError(null);
-    const attempt = Symbol("connect");
-    pendingConnect.current = attempt;
-    const initiatingToken = getToken();
-    let cleanupTransport: Transport | null = null;
-    let cleanupClient: CompanionClient | null = null;
-    try {
-      const nextTransport = createTransport();
-      const nextClient = new CompanionClient(nextTransport);
-      cleanupTransport = nextTransport;
-      cleanupClient = nextClient;
-      nextClient.onPush(onPush);
-      nextTransport.onDisconnect(() => {
-        setConnected(false);
-        setError("Radio disconnected — reconnecting…");
+    const token = getToken();
+    const link = createTransport();
+    client.current?.disconnect();
+    transport.current?.disconnect();
+    transport.current = link;
+    ready.current = false;
+    const owns = () => transport.current === link && !!token && getToken() === token;
+    // Each GATT generation gets a new request map, including the streamed contacts.
+    const handshake = async () => {
+      if (!owns()) throw new Error("Connection cancelled");
+      const radio = new CompanionClient(link);
+      client.current = radio;
+      const info = await radio.start("coredrive");
+      if (!owns() || client.current !== radio || !link.connected) throw new Error("Radio disconnected");
+      radio.onPush(push => {
+        if (owns() && client.current === radio && ready.current) onPush(push);
       });
-      nextTransport.onReconnect(async () => {
-        try {
-          const info = await nextClient.start("coredrive");
-          setDeviceName(info.name ?? nextTransport.name);
-          setConnected(true);
-          setError(null);
-          syncRadioContacts(nextClient);
-        } catch (reconnectError) {
-          setError(reconnectError instanceof Error ? reconnectError.message : "Reconnect failed");
-        }
-      });
-      nextTransport.onReconnectFailed(() => {
-        setConnected(false);
-        if (liveRef.current) {
-          void stop();
-        } else {
-          setStage("radio");
-          setError("Radio disconnected");
-        }
-      });
-      await nextTransport.connect({ allDevices: showAll });
-      // Sign-out can happen while the GATT handshake is in flight. Never adopt
-      // a connection that belongs to an attempt the user has abandoned.
-      if (pendingConnect.current !== attempt || !initiatingToken || getToken() !== initiatingToken) {
-        nextClient.disconnect();
-        nextTransport.disconnect();
-        return;
-      }
-      const info = await nextClient.start("coredrive");
-      pendingConnect.current = null;
-      client.current = nextClient;
-      transport.current = nextTransport;
-      setDeviceName(info.name ?? nextTransport.name);
+      ready.current = true;
+      setRecovering(false);
+      setDeviceName(info.name ?? link.name);
       setConnected(true);
-      syncRadioContacts(nextClient);
-    } catch (connectError) {
-      // A failed APP_START must not leave an open GATT link behind: the next
-      // attempt needs a clean transport, and a hidden connection would keep the
-      // radio bonded to a page the user cannot see.
-      cleanupClient?.disconnect();
-      cleanupTransport?.disconnect();
-      setError(connectError instanceof Error ? connectError.message : "Could not connect");
+      setError(null);
+      syncRadioContacts(radio);
+    };
+    link.onDisconnect(() => {
+      if (!owns()) return;
+      ready.current = false;
+      client.current?.disconnect();
+      client.current = null;
+      setConnected(false);
+      setRecovering(true);
+      setError("Recording paused. Reconnecting to the radio…");
+    });
+    link.onReconnect(handshake);
+    link.onReconnectFailed(() => {
+      if (!owns()) return;
+      setRecovering(false);
+      setError("Radio did not reconnect. Choose the radio again.");
+      link.disconnect();
+      if (liveRef.current) void stop();
+    });
+    try {
+      await link.connect({ allDevices: showAll });
+      await handshake();
+    } catch (failure) {
+      link.disconnect();
+      if (!owns()) return;
+      client.current?.disconnect();
+      client.current = null;
+      setConnected(false);
+      setRecovering(false);
+      setError(failure instanceof Error ? failure.message : "Could not connect");
     } finally {
-      if (pendingConnect.current === attempt) pendingConnect.current = null;
-      setBusy(false);
+      if (owns()) setBusy(false);
     }
   }
 
@@ -491,19 +490,22 @@ export function App() {
     if (!liveRef.current || !session || !owner) return;
     liveRef.current = false;
     setBusy(true);
+    setRecovering(false);
     const endedAt = new Date().toISOString();
     let after: number | undefined;
     try {
       await polling.current?.catch(() => undefined);
-      if (active && client.current === active && transport.current?.connected) {
+      if (ready.current && active && client.current === active && transport.current?.connected) {
         after = (await active.radioStats()).txAirSecs;
       }
     } catch {
       // Close without a verdict if the radio went away.
     } finally {
       active?.disconnect();
-      if (client.current === active) {
+      if (drive.current === session && sessionRef.current === session.id) {
         transport.current?.disconnect();
+        ready.current = false;
+        client.current?.disconnect();
         transport.current = client.current = null;
         setConnected(false);
       }
@@ -524,9 +526,10 @@ export function App() {
 
   async function signOut() {
     // Best effort revocation before the token is forgotten locally.
-    pendingConnect.current = null;
-    await logout();
+    ready.current = false; setRecovering(false);
+    void logout();
     clearSession();
+    setBusy(false);
     setUsername(null);
     liveRef.current = false;
     sessionRef.current = null;
@@ -547,7 +550,7 @@ export function App() {
           <span className="dot" />
           <span className="wordmark">COREDRIVE</span>
         </div>
-        <span className="pill">{stage === "live" ? "listening" : "passive only"}</span>
+        <span className="pill">{stage === "live" ? (connected ? "listening" : "paused") : "passive only"}</span>
       </header>
 
       {stage === "gate" && (
@@ -610,10 +613,10 @@ export function App() {
           </p>
           {!connected ? (
             <>
-              <button onClick={() => void connectRadio()} disabled={busy}>
+              <button onClick={() => void connectRadio()} disabled={busy || recovering}>
                 {busy ? "Connecting…" : "Choose radio"}
               </button>
-              <button className="secondary" onClick={() => void connectRadio(true)} disabled={busy}>
+              <button className="secondary" onClick={() => void connectRadio(true)} disabled={busy || recovering}>
                 Show all Bluetooth devices
               </button>
               <p className="meta">
@@ -646,7 +649,8 @@ export function App() {
 
       {stage === "live" && (
         <section className="panel">
-          <p className="eyebrow">listening</p>
+          <p className="eyebrow">{connected ? "listening" : "paused"}</p>
+          {error && <p role="alert" className="error">{error}</p>}
           <h1>{counters.frames} packets</h1>
           <div className="stats">
             <div>
@@ -680,6 +684,7 @@ export function App() {
       {stage === "summary" && (
         <section className="panel">
           <p className="eyebrow">session</p>
+          {error && <p role="alert" className="error">{error}</p>}
           <h1>{counters.frames} packets logged.</h1>
           <p className="lede">
             {counters.sent} uploaded, {counters.duplicates} duplicates, {counters.rejected} quarantined,

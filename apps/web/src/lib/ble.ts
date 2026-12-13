@@ -9,19 +9,27 @@ export class BluetoothTransport implements Transport {
   private tx: BluetoothRemoteGATTCharacteristic | null = null;
   private dataHandler: ((frame: Uint8Array) => void) | null = null;
   private disconnectHandler: (() => void) | null = null;
-  private reconnectHandler: (() => void) | null = null;
+  private reconnectHandler: (() => Promise<void>) | null = null;
   private reconnectFailedHandler: (() => void) | null = null;
+  private epoch = 0;
+  private detach(): void {
+    this.epoch++;
+    this.tx?.removeEventListener("characteristicvaluechanged", this.handleFrameValue);
+    this.tx = this.rx = null;
+  }
   private reconnecting = false;
   private stopping = false;
 
   private readonly handleGattDisconnected = (): void => {
     if (this.stopping) return;
+    this.detach();
     this.disconnectHandler?.();
     void this.reconnect();
   };
 
   private readonly handleFrameValue = (event: Event): void => {
     const target = event.target as BluetoothRemoteGATTCharacteristic;
+    if (target !== this.tx) return;
     const value = target.value;
     if (value) this.dataHandler?.(new Uint8Array(value.buffer));
   };
@@ -42,7 +50,7 @@ export class BluetoothTransport implements Transport {
     this.disconnectHandler = handler;
   }
 
-  onReconnect(handler: () => void): void {
+  onReconnect(handler: () => Promise<void>): void {
     this.reconnectHandler = handler;
   }
 
@@ -77,7 +85,7 @@ export class BluetoothTransport implements Transport {
       throw error;
     }
 
-    this.stopping = false;
+    if (this.stopping) throw new Error("Connection cancelled");
     this.device = device;
     device.addEventListener("gattserverdisconnected", this.handleGattDisconnected);
 
@@ -92,7 +100,15 @@ export class BluetoothTransport implements Transport {
   }
 
   private async attach(device: BluetoothDevice): Promise<void> {
+    const epoch = ++this.epoch;
+    const check = () => {
+      if (this.stopping || this.device !== device || epoch !== this.epoch || !device.gatt?.connected) {
+        throw new Error("Radio disconnected");
+      }
+    };
     const server = await device.gatt?.connect();
+    if (this.stopping) server?.disconnect();
+    check();
     if (!server) throw new Error("Could not connect to the radio");
 
     let service: BluetoothRemoteGATTService;
@@ -104,7 +120,9 @@ export class BluetoothTransport implements Transport {
       );
     }
 
+    check();
     const characteristics = await service.getCharacteristics();
+    check();
     const rx = characteristics.find((c) => c.uuid === RX_UUID) ?? null;
     const tx = characteristics.find((c) => c.uuid === TX_UUID) ?? null;
     if (!rx || !tx) throw new Error("Companion service is missing characteristics");
@@ -114,6 +132,7 @@ export class BluetoothTransport implements Transport {
     if (this.tx) this.tx.removeEventListener("characteristicvaluechanged", this.handleFrameValue);
 
     await tx.startNotifications();
+    check();
     tx.addEventListener("characteristicvaluechanged", this.handleFrameValue);
     this.rx = rx;
     this.tx = tx;
@@ -126,14 +145,21 @@ export class BluetoothTransport implements Transport {
       for (const delay of RECONNECT_DELAYS_MS) {
         if (this.stopping) return;
         await new Promise((resolve) => setTimeout(resolve, delay));
+        if (this.stopping || !this.device) return;
         try {
           await this.attach(this.device);
-          this.reconnectHandler?.();
+          if (!this.reconnectHandler) throw new Error("Missing handshake");
+          await this.reconnectHandler();
+          if (!this.connected || !this.rx) throw new Error("Radio disconnected");
           return;
         } catch {
-          // try the next delay
+          if (this.stopping) return;
+          this.detach();
+          this.disconnectHandler?.();
+          this.device?.gatt?.disconnect();
         }
       }
+      if (this.stopping) return;
       this.reconnectFailedHandler?.();
     } finally {
       this.reconnecting = false;
@@ -147,6 +173,7 @@ export class BluetoothTransport implements Transport {
 
   disconnect(): void {
     this.stopping = true;
+    this.detach();
     this.device?.removeEventListener("gattserverdisconnected", this.handleGattDisconnected);
     this.tx?.removeEventListener("characteristicvaluechanged", this.handleFrameValue);
     try {
