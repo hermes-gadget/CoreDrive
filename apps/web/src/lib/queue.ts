@@ -109,6 +109,7 @@ export async function count(username: string): Promise<number> {
   const all = (await (await db()).getAll(STORE)) as QueueItem[];
   return all.filter((item) => item.username === username && !item.quarantine).length;
 }
+
 async function storeCurrent(store: string, row: QueueItem | CloseJob) {
   const tx = (await db()).transaction([store, GENERATIONS], "readwrite");
   const generation = await tx.objectStore(GENERATIONS).get(row.username);

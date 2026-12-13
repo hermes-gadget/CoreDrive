@@ -175,7 +175,6 @@ export class BluetoothTransport implements Transport {
     this.stopping = true;
     this.detach();
     this.device?.removeEventListener("gattserverdisconnected", this.handleGattDisconnected);
-    this.tx?.removeEventListener("characteristicvaluechanged", this.handleFrameValue);
     try {
       this.device?.gatt?.disconnect();
     } catch {

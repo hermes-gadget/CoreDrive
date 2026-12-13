@@ -103,7 +103,8 @@ export function App() {
       liveRef.current = false;
       sessionRef.current = null;
       ownerRef.current = null;
-      ready.current = false; setRecovering(false);
+      ready.current = false;
+      setRecovering(false);
       client.current?.disconnect();
       transport.current?.disconnect();
       client.current = null;
@@ -137,6 +138,7 @@ export function App() {
       const state = await accountState(token, remove);
       const discarded = await reconcile(owner, state.generation);
       if (getToken() !== token) return;
+      setError(previous => previous === "Could not refresh account settings." ? null : previous);
       if (revision === shareRevision.current && revision % 2 === 0) {
         shareRef.current = state.sharing;
         setShareRepeaters(state.sharing);
@@ -168,6 +170,7 @@ export function App() {
   useEffect(() => {
     shareRef.current = false;
     setShareRepeaters(false);
+    displayed.current = null;
     setProfile(null);
     setNotice("");
     if (!accountToken) return;
@@ -230,20 +233,21 @@ export function App() {
               keepalive,
             );
           } catch (error) {
+            if (getToken() !== token) return;
             if (error instanceof UploadError && error.status === 409) return await refresh();
             if (error instanceof UploadError && error.status === 401) {
               // A later tab may have signed in while this request was pending.
               // Only clear the session that actually failed.
-              if (getSession()?.token === token) {
-                clearSession();
-                setUsername(null);
-                setStage("login");
-                setError("Session expired");
-              }
+              if (getSession()?.token !== token) return;
+              clearSession();
+              setUsername(null);
+              setStage("login");
+              setError("Session expired");
               liveRef.current = false;
               sessionRef.current = null;
               ownerRef.current = null;
-              ready.current = false; setRecovering(false);
+              ready.current = false;
+              setRecovering(false);
               client.current?.disconnect();
               transport.current?.disconnect();
               client.current = null;
@@ -266,6 +270,8 @@ export function App() {
             }
           }
           await settle(ids, result.errors);
+          if (getToken() !== token) return;
+          setCounters(c => ({ ...c, queued: Math.max(0, c.queued - ids.length) }));
           if (displayed.current === sessionId) {
             const receipt = result;
             setCounters(c => ({ ...c, sent: c.sent + receipt.accepted,
@@ -311,7 +317,7 @@ export function App() {
       const position = fixRef.current;
       const sessionId = sessionRef.current;
       const token = getToken();
-      if (!ready.current || !liveRef.current || !active || !position || !sessionId || !token || noiseBusy.current) return;
+      if (ownerRef.current !== getUsername() || !ready.current || !liveRef.current || !active || !position || !sessionId || !token || noiseBusy.current) return;
       if (position.accuracy > MAX_FIX_ACCURACY_M) return;
       if (Date.now() - position.time > MAX_FIX_AGE_MS) return;
 
@@ -320,7 +326,7 @@ export function App() {
         const read = active.radioStats();
         polling.current = read;
         const stats = await read;
-        if (!liveRef.current || sessionRef.current !== sessionId || getToken() !== token) return;
+        if (client.current !== active || !ready.current || !liveRef.current || sessionRef.current !== sessionId || getToken() !== token) return;
         await postNoise(
           {
             sessionId,
@@ -402,6 +408,7 @@ export function App() {
       if (displayed.current !== sessionId) return;
       setCounters((current) => ({ ...current, frames: current.frames + 1 }));
     }).catch((error) => {
+      if (displayed.current !== sessionId) return;
       setCounters((current) => ({
         ...current,
         lastError: error instanceof Error ? error.message : "Could not store observation",
@@ -559,6 +566,7 @@ export function App() {
     liveRef.current = false;
     setBusy(true);
     setRecovering(false);
+    if (!ready.current) setError(message => message?.includes("Reconnecting") ? "Drive stopped while disconnected." : message);
     const endedAt = new Date().toISOString();
     let after: number | undefined;
     try {
@@ -576,6 +584,7 @@ export function App() {
         client.current?.disconnect();
         transport.current = client.current = null;
         setConnected(false);
+        setRecovering(false);
       }
     }
     try {
@@ -594,7 +603,8 @@ export function App() {
 
   async function signOut() {
     // Best effort revocation before the token is forgotten locally.
-    ready.current = false; setRecovering(false);
+    ready.current = false;
+    setRecovering(false);
     void logout();
     clearSession();
     setBusy(false);
@@ -714,6 +724,7 @@ export function App() {
           {!connected && !recovering && <button className="link" disabled={busy || savingShare} onClick={() => {
             if (!window.confirm("Delete your drives, queued observations, noise samples and published repeaters? This cannot be undone.")) return;
             setBusy(true);
+            setNotice("");
             void refresh(true).finally(() => setBusy(false));
           }}>Delete my drive data</button>}
           <button className="link" onClick={() => void signOut()}>

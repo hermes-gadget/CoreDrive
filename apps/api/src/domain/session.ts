@@ -35,6 +35,7 @@ export async function saveSession(db: PoolClient, user: string, id: string,
       info.txAirSecsBefore, info.txAirSecsAfter, info.startedAt, endedAt]);
   return result.rows[0];
 }
+
 // Old clients have no generation and are valid only before the first deletion.
 // Hold this lock through commit so deletion cannot interleave with a writer.
 export async function currentCapture(db: PoolClient, user: string, generation = 0) {

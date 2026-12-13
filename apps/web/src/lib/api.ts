@@ -1,5 +1,5 @@
 import type { ContactPush } from "@coredrive/companion";
-import type { Observation } from "@coredrive/protocol";
+import type { Observation, SessionInfo } from "@coredrive/protocol";
 
 export const SESSION_STORAGE_KEY = "coredrive.session";
 const SESSION_KEY = SESSION_STORAGE_KEY;
@@ -10,8 +10,6 @@ interface StoredSession {
   token: string;
   username: string;
 }
-
-import type { SessionInfo } from "@coredrive/protocol";
 
 export interface UploadResult {
   statuses: ("accepted" | "duplicate" | "rejected")[];
@@ -251,6 +249,7 @@ export async function upload(
   }
   return result;
 }
+
 export async function accountState(token: string, remove = false) {
   const response = await fetch(remove ? "/api/v1/me/data" : "/api/v1/me", {
     method: remove ? "DELETE" : "GET", cache: "no-store",

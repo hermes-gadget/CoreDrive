@@ -127,7 +127,7 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
 
           const inserted = await client.query(
             `INSERT INTO ingest_outbox (id, username, topic, payload, dedupe_key)
-             SELECT $1, $2, $3, $4, $5
+             SELECT $1::uuid, $2::text, $3::text, $4::jsonb, $5::text
              WHERE $6::uuid IS NULL OR NOT EXISTS (
                SELECT 1 FROM observations WHERE user_id = $7 AND reception_id = $6
              )
