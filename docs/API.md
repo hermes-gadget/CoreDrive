@@ -23,7 +23,7 @@ curl -sS -X POST https://wardrive.nemesh.uk/api/v1/auth/login \
 
 ## Ingest
 
-`POST /ingest` accepts one to 200 observations.
+`POST /ingest` accepts one to 200 observations. Generate a new `receptionId` (UUID) per reception and reuse it on retry. `time` is reception time in Unix seconds; `fixAgeMs` is separate (0–5000). Legacy senders without IDs use content-based deduplication. Omit unknown payload lengths; zero is invalid. Encoded paths must fit 64 bytes.
 
 ```bash
 curl -sS -X POST https://wardrive.nemesh.uk/api/v1/ingest \

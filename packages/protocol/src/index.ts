@@ -5,6 +5,8 @@ export const SERVICE_VERSION = "0.1.0";
 
 export const observationSchema = z.object({
   type: z.literal("OBS"),
+  receptionId: z.string().uuid().optional(),
+  fixAgeMs: z.number().int().min(0).max(5000).optional(),
   time: z.number().int().positive(),
   lat: z.number().min(-90).max(90),
   lon: z.number().min(-180).max(180),

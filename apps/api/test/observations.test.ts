@@ -146,3 +146,11 @@ describe("dedupeKey", () => {
 it("rejects a path exceeding the radio byte budget", () => {
   expect(normaliseObservation({ ...base, hops: 33, path: Array(33).fill("1234") }).ok).toBe(false);
 });
+it("uses reception identity scoped to the account, not the fix or packet", () => {
+  const key = (username: string, receptionId: string, time = now) =>
+    dedupeKey(username, { ...base, receptionId, time }, base.lat, base.lon);
+  const a = crypto.randomUUID();
+  expect(key("one", a)).toBe(key("one", a, now + 1));
+  expect(key("one", a)).not.toBe(key("one", crypto.randomUUID()));
+  expect(key("one", a)).not.toBe(key("two", a));
+});

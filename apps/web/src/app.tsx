@@ -170,7 +170,7 @@ export function App() {
           try {
             result = await upload(
               { ...group[0]!.session, id: sessionId },
-              group.map((item) => item.obs),
+              group.map(item => ({ ...item.obs, receptionId: item.id })),
               token,
               keepalive,
             );
@@ -296,6 +296,8 @@ export function App() {
     if (!liveRef.current || push.kind !== "rx") return;
 
     const drop = () => setCounters((current) => ({ ...current, dropped: current.dropped + 1 }));
+    const received = Date.now();
+    const id = crypto.randomUUID();
     const raw = push.frame.slice();
     const parsed = parseFrame(raw);
     const position = fixRef.current;
@@ -306,12 +308,15 @@ export function App() {
     if (!position || !sessionId || !account || !session) return drop();
     if (getUsername() !== account) return drop();
     if (position.accuracy > MAX_FIX_ACCURACY_M) return drop();
-    if (Date.now() - position.time > MAX_FIX_AGE_MS) return drop();
+    const age = received - position.time;
+    if (age < 0 || age > MAX_FIX_AGE_MS) return drop();
 
     void packetHash(raw, parsed).then(async (hash) => {
       const obs: Observation = {
         type: "OBS",
-        time: Math.floor(position.time / 1000),
+        time: Math.floor(received / 1000),
+        receptionId: id,
+        fixAgeMs: Math.round(age),
         lat: position.lat,
         lon: position.lon,
         accuracyM: Math.round(position.accuracy),
@@ -328,7 +333,7 @@ export function App() {
       };
 
       await enqueue({
-        id: crypto.randomUUID(),
+        id,
         username: account,
         session,
         sessionId,

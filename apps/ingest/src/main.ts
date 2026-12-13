@@ -144,11 +144,11 @@ async function store(db: pg.PoolClient, raw: Buffer): Promise<void> {
           id, session_id, user_id, time, lat, lon, grid_id, accuracy_m, snr, rssi,
           route_type, packet_type, hops, hash_size, path_ids, heard_id, sender_key,
           packet_hash, payload_len, channel_hash, low_resolution, ambiguous, raw_frame,
-          source, dedupe_key
+          source, dedupe_key, reception_id, fix_age_ms
        ) VALUES (
           $1, $2, $3, to_timestamp($4), $5, $6, $7, $8, $9, $10,
           $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, false, NULL,
-          $22, $23
+          $22, $23, $24, $25
        )
        ON CONFLICT (dedupe_key, time) DO NOTHING
        RETURNING id`,
@@ -176,6 +176,8 @@ async function store(db: pg.PoolClient, raw: Buffer): Promise<void> {
         obs.hashSize < 2,
         envelope.source,
         envelope.dedupeKey,
+        obs.receptionId ?? null,
+        obs.fixAgeMs ?? null,
       ],
     );
 

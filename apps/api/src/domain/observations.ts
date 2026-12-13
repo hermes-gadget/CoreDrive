@@ -9,6 +9,10 @@ export function dedupeKey(
   lat: number,
   lon: number,
 ): string {
+  if (obs.receptionId) {
+    return createHash("sha256").update(JSON.stringify([username, obs.receptionId.toLowerCase()])).digest("hex");
+  }
+  // Compatibility for senders predating reception IDs.
   const material = [
     username,
     obs.packetHash.toLowerCase(),

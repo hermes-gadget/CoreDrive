@@ -130,7 +130,10 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
 
           const inserted = await client.query(
             `INSERT INTO ingest_outbox (id, username, topic, payload, dedupe_key)
-             VALUES ($1, $2, $3, $4, $5)
+             SELECT $1, $2, $3, $4, $5
+             WHERE $6::uuid IS NULL OR NOT EXISTS (
+               SELECT 1 FROM observations WHERE user_id = $7 AND reception_id = $6
+             )
              ON CONFLICT (dedupe_key) DO NOTHING
              RETURNING id`,
             [
@@ -139,6 +142,8 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
               `${config.MQTT_TOPIC_PREFIX}/${auth.username}/packets`,
               envelope,
               item.key,
+              item.obs.obs.receptionId ?? null,
+              auth.userId,
             ],
           );
 
