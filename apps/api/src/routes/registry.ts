@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authenticate } from "../auth/authenticate.js";
 import { pool } from "../db/pool.js";
-import { repeaterContacts } from "../domain/privacy.js";
+import { changeSharing, repeaterContacts } from "../domain/privacy.js";
 
 const NODE_TYPES: Record<number, string> = {
   1: "chat",
@@ -62,15 +62,16 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
           return reply.code(202).send({ accepted: 0, skipped });
         }
 
+        await client.query("BEGIN");
         const optIn = await client.query<{ share_infrastructure: boolean }>(
-          "SELECT share_infrastructure FROM users WHERE id = $1",
+          "SELECT share_infrastructure FROM users WHERE id = $1 FOR UPDATE",
           [request.auth!.userId],
         );
         if (!optIn.rows[0]?.share_infrastructure) {
+          await client.query("ROLLBACK");
           return reply.code(403).send({ error: { code: "opt_in_required" } });
         }
 
-        await client.query("BEGIN");
         let accepted = 0;
 
         for (const contact of infrastructure) {
@@ -140,10 +141,7 @@ export async function registryRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: authenticate, config: { rateLimit: { max: 6, timeWindow: "1 minute" } } },
     async (request, reply) => {
       if (!pool) return reply.code(503).send({ error: { code: "unavailable" } });
-      const result = await pool.query("DELETE FROM repeaters WHERE owner_id = $1", [
-        request.auth!.userId,
-      ]);
-      return { deleted: result.rowCount ?? 0 };
+      return { deleted: await changeSharing(pool, request.auth!.userId, false) };
     },
   );
 }

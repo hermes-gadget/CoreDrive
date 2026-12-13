@@ -1,5 +1,5 @@
 import type { ContactPush } from "@coredrive/companion";
-import type { Observation } from "@coredrive/protocol";
+import type { Observation, SessionInfo } from "@coredrive/protocol";
 
 export const SESSION_STORAGE_KEY = "coredrive.session";
 const SESSION_KEY = SESSION_STORAGE_KEY;
@@ -11,17 +11,9 @@ interface StoredSession {
   username: string;
 }
 
-export interface SessionInfo {
-  id?: string;
-  client: string;
-  appVersion: string;
-  device: string;
-  radioFreq?: string;
-  txAirSecsBefore?: number;
-  txAirSecsAfter?: number;
-}
-
 export interface UploadResult {
+  statuses: ("accepted" | "duplicate" | "rejected")[];
+  sessionId: string;
   accepted: number;
   rejected: number;
   duplicates: number;
@@ -29,23 +21,19 @@ export interface UploadResult {
 }
 
 export async function finalizeSession(
-  sessionId: string,
-  txAirSecsBefore: number | null,
-  txAirSecsAfter: number | null,
-  token: string,
+  session: SessionInfo & { id: string; endedAt: string }, token: string,
 ): Promise<void> {
-  await fetch(`/api/v1/sessions/${sessionId}/finalize`, {
+  const response = await fetch(`/api/v1/sessions/${session.id}/finalize`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({
-      txAirSecsBefore: txAirSecsBefore ?? undefined,
-      txAirSecsAfter: txAirSecsAfter ?? undefined,
-    }),
+    body: JSON.stringify(session),
+    signal: AbortSignal.timeout(10000),
     keepalive: true,
   });
+  if (!response.ok) throw new UploadError(`Drive close failed (${response.status})`, response.status);
 }
 
 export async function syncContacts(contacts: ContactPush[], token = getToken()): Promise<void> {
@@ -80,6 +68,7 @@ export async function syncContacts(contacts: ContactPush[], token = getToken()):
 }
 
 export interface NoiseSample {
+  generation: number;
   sessionId?: string;
   time: number;
   lat: number;
@@ -115,16 +104,9 @@ export async function setShareInfrastructure(share: boolean, token: string): Pro
     body: JSON.stringify({ shareInfrastructure: share }),
     signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw new UploadError(`Settings failed (${response.status})`, response.status);
-}
-
-export async function clearContacts(token: string): Promise<void> {
-  const response = await fetch("/api/v1/registry/contacts", {
-    method: "DELETE",
-    headers: { authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new UploadError(`Contact removal failed (${response.status})`, response.status);
+  if (!response.ok || (await response.json()).settings?.shareInfrastructure !== share) {
+    throw new UploadError(`Settings not confirmed (${response.status})`, response.status);
+  }
 }
 
 export class UploadError extends Error {
@@ -252,5 +234,29 @@ export async function upload(
     throw new UploadError(`Upload failed (${response.status})`, response.status);
   }
 
-  return (await response.json()) as UploadResult;
+  const result = (await response.json()) as UploadResult;
+  const { statuses, errors, accepted, duplicates, rejected } = result;
+  if (response.status !== 202 || result.sessionId !== session.id ||
+      !Array.isArray(statuses) || statuses.length !== observations.length ||
+      statuses.filter(s => s === "accepted").length !== accepted ||
+      statuses.filter(s => s === "duplicate").length !== duplicates ||
+      statuses.filter(s => s === "rejected").length !== rejected ||
+      accepted + duplicates + rejected !== observations.length ||
+      !Array.isArray(errors) || errors.length !== rejected ||
+      new Set(errors.map(e => e.index)).size !== rejected ||
+      errors.some(e => !Number.isInteger(e.index) || statuses[e.index] !== "rejected" || !e.message)) {
+    throw new Error("Incomplete upload receipt; kept the observations");
+  }
+  return result;
+}
+
+export async function accountState(token: string, remove = false) {
+  const response = await fetch(remove ? "/api/v1/me/data" : "/api/v1/me", {
+    method: remove ? "DELETE" : "GET", cache: "no-store",
+    headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new UploadError(`Account request failed (${response.status})`, response.status);
+  const body = await response.json();
+  if (!Number.isSafeInteger(body.generation) || body.generation < 0) throw new Error("Missing account generation");
+  return { generation: body.generation as number, sharing: body.settings?.shareInfrastructure === true };
 }

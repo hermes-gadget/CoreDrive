@@ -29,23 +29,30 @@ export function PrivacyPage() {
 
         <h2>What is not collected</h2>
         <ul>
-          <li>Message contents, contacts, or other users' locations.</li>
+          <li>Message contents or contacts for people, rooms and sensors.</li>
           <li>Anything from the phone beyond location and the radio connection.</li>
           <li>Advertising or analytics identifiers.</li>
         </ul>
 
         <h2>What is public</h2>
         <p>
+          If you turn on repeater sharing, we receive repeater names, keys, paths, coordinates and
+          contact times. The public map may show exact repeater locations, names, keys and last-heard
+          times. Turn sharing off to withdraw your contributions.
+        </p>
+        <p>
           The public map shows grid cells of roughly 250 metres, with timestamps bucketed to five
-          minutes. It never shows a continuous track or an exact position. Signed-in users can see
+          minutes. It does not publish exact driver positions. Signed-in users can see
           their own exact observations.
         </p>
 
         <h2>Retention and deletion</h2>
         <p>
-          Raw observations are kept for 180 days. Aggregated cells are kept indefinitely. An
-          account can delete its raw data from the account page; the deletion is recorded in an
-          audit log.
+          Raw observations are kept for 180 days. Map cells are calculated from retained observations.
+          During a drive, the app also sends a noise reading with your precise position every 30 seconds
+          when available. Noise samples have no automatic expiry. On the disconnected radio screen,
+          choose Delete my drive data to remove observations, noise samples, drives and shared repeaters.
+          Other signed-in phones discard older queued positions when they reconnect. Deletion is logged.
         </p>
 
         <h2>Accounts</h2>

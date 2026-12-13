@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { ingestRequestSchema, gridId } from "@coredrive/protocol";
+import { batchSchema, observationSchema } from "@coredrive/protocol";
+import { currentCapture, saveSession } from "../domain/session.js";
 import { config } from "../config.js";
 import { pool } from "../db/pool.js";
 import { authenticate } from "../auth/authenticate.js";
@@ -41,7 +42,7 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
           .send({ error: { code: "unavailable", message: "Service unavailable" } });
       }
 
-      const parsed = ingestRequestSchema.safeParse(request.body);
+      const parsed = batchSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.code(400).send({
           error: {
@@ -55,15 +56,23 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
       const { session, data } = parsed.data;
       const sessionId = session?.id ?? randomUUID();
       const errors: Array<{ index: number; message: string }> = [];
-      const prepared: Array<{ obs: NormalisedObservation; key: string }> = [];
+      const statuses = data.map(() => "rejected");
+      const prepared: Array<{ index: number; obs: NormalisedObservation; key: string }> = [];
 
       for (const [index, obs] of data.entries()) {
-        const result = normaliseObservation(obs);
+        const row = observationSchema.safeParse(obs);
+        if (!row.success) {
+          const issue = row.error.issues[0]!;
+          errors.push({ index, message: `${issue.path.join(".")}: ${issue.message}` });
+          continue;
+        }
+        const result = normaliseObservation(row.data);
         if (!result.ok) {
           errors.push({ index, message: result.error });
           continue;
         }
         prepared.push({
+          index,
           obs: result.value,
           key: dedupeKey(
             auth.username,
@@ -76,8 +85,8 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
 
       if (prepared.length === 0) {
         ingestItems.inc({ result: "rejected" }, errors.length);
-        return reply.code(400).send({
-          error: { code: "invalid_payload", message: "No valid observations", details: errors },
+        return reply.code(202).send({
+          accepted: 0, rejected: errors.length, duplicates: 0, sessionId, errors, statuses,
         });
       }
 
@@ -85,56 +94,13 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
       try {
         await client.query("BEGIN");
 
-        const userUpsert = await client.query<{ data_generation: number }>(
-          `INSERT INTO users (username, last_seen)
-           VALUES ($1, now())
-           ON CONFLICT (username) DO UPDATE SET last_seen = now()
-           RETURNING data_generation`,
-          [auth.username],
-        );
-        const generation = userUpsert.rows[0]?.data_generation ?? 0;
-
-        const sessionOwner = await client.query<{ user_id: string }>(
-          "SELECT user_id FROM sessions WHERE id = $1",
-          [sessionId],
-        );
-        if (sessionOwner.rows[0] && sessionOwner.rows[0].user_id !== auth.userId) {
+        const generation = session?.generation ?? 0;
+        if (!await currentCapture(client, auth.userId, generation)) {
           await client.query("ROLLBACK");
-          return reply
-            .code(403)
-            .send({ error: { code: "forbidden", message: "Session belongs to another user" } });
+          return reply.code(409).send({ error: { code: "stale_generation" } });
         }
-
-        const sessionUpsert = await client.query<{ id: string }>(
-          `INSERT INTO sessions (id, user_id, started_at, last_seen_at, client, app_version, device_model, radio_freq,
-                                 tx_air_secs_before, tx_air_secs_after, zero_tx_verified)
-           VALUES ($1, $2, now(), now(), $3, $4, $5, $6, $7, $8,
-                   CASE WHEN $7::bigint IS NULL OR $8::bigint IS NULL THEN NULL
-                        ELSE $7::bigint = $8::bigint END)
-           ON CONFLICT (id) DO UPDATE
-             SET last_seen_at = now(),
-                 client = COALESCE(EXCLUDED.client, sessions.client),
-                 app_version = COALESCE(EXCLUDED.app_version, sessions.app_version),
-                 device_model = COALESCE(EXCLUDED.device_model, sessions.device_model),
-                 radio_freq = COALESCE(EXCLUDED.radio_freq, sessions.radio_freq),
-                 tx_air_secs_before = COALESCE(EXCLUDED.tx_air_secs_before, sessions.tx_air_secs_before),
-                 tx_air_secs_after = COALESCE(EXCLUDED.tx_air_secs_after, sessions.tx_air_secs_after),
-                 zero_tx_verified = COALESCE(EXCLUDED.zero_tx_verified, sessions.zero_tx_verified)
-           WHERE sessions.user_id = EXCLUDED.user_id
-           RETURNING id`,
-          [
-            sessionId,
-            auth.userId,
-            session?.client ?? "pwa",
-            session?.appVersion ?? null,
-            session?.device ?? null,
-            session?.radioFreq ?? null,
-            session?.txAirSecsBefore ?? null,
-            session?.txAirSecsAfter ?? null,
-          ],
-        );
-
-        if (sessionUpsert.rowCount === 0) {
+        await client.query("UPDATE users SET last_seen = now() WHERE id = $1", [auth.userId]);
+        if (!await saveSession(client, auth.userId, sessionId, session ?? {})) {
           await client.query("ROLLBACK");
           return reply
             .code(403)
@@ -161,7 +127,10 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
 
           const inserted = await client.query(
             `INSERT INTO ingest_outbox (id, username, topic, payload, dedupe_key)
-             VALUES ($1, $2, $3, $4, $5)
+             SELECT $1::uuid, $2::text, $3::text, $4::jsonb, $5::text
+             WHERE $6::uuid IS NULL OR NOT EXISTS (
+               SELECT 1 FROM observations WHERE user_id = $7 AND reception_id = $6
+             )
              ON CONFLICT (dedupe_key) DO NOTHING
              RETURNING id`,
             [
@@ -170,12 +139,16 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
               `${config.MQTT_TOPIC_PREFIX}/${auth.username}/packets`,
               envelope,
               item.key,
+              item.obs.obs.receptionId ?? null,
+              auth.userId,
             ],
           );
 
           if (inserted.rowCount === 0) {
+            statuses[item.index] = "duplicate";
             duplicates += 1;
           } else {
+            statuses[item.index] = "accepted";
             accepted += 1;
           }
         }
@@ -193,7 +166,8 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
           rejected: errors.length,
           duplicates,
           sessionId,
-          errors: errors.slice(0, 10),
+          errors,
+          statuses,
         });
       } catch (error) {
         await client.query("ROLLBACK");

@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
+import { currentCapture, saveSession } from "../domain/session.js";
+import { sessionInfoSchema } from "@coredrive/protocol";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
 import { authenticate } from "../auth/authenticate.js";
 import { generateApiKey, hashApiKey, keyPrefix } from "../auth/apiKeys.js";
+import { changeSharing } from "../domain/privacy.js";
 import { USER_DATA_DELETIONS } from "../domain/userData.js";
 
 const keySchema = z.object({ label: z.string().max(64).optional() });
@@ -19,6 +22,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
          (SELECT count(*)::int FROM sessions WHERE user_id = $1) AS sessions,
          (SELECT count(*)::int FROM observations WHERE user_id = $1) AS observations,
          (SELECT max(time) FROM observations WHERE user_id = $1) AS last_observation,
+         (SELECT data_generation FROM users WHERE id = $1) AS generation,
          (SELECT share_infrastructure FROM users WHERE id = $1) AS share_infrastructure`,
       [auth.userId],
     );
@@ -30,6 +34,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
         observations: rows[0].observations,
         last_observation: rows[0].last_observation,
       },
+      generation: rows[0].generation,
       settings: { shareInfrastructure: rows[0].share_infrastructure ?? false },
     };
   });
@@ -43,17 +48,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({ error: { code: "invalid_payload" } });
     }
 
-    await pool.query("UPDATE users SET share_infrastructure = $2 WHERE id = $1", [
-      auth.userId,
-      parsed.data.shareInfrastructure,
-    ]);
-
-    // Turning the opt-in off must remove what was published, not just stop
-    // future uploads.
-    if (!parsed.data.shareInfrastructure) {
-      await pool.query("DELETE FROM repeaters WHERE owner_id = $1", [auth.userId]);
-    }
-
+    await changeSharing(pool, auth.userId, parsed.data.shareInfrastructure);
     return { settings: { shareInfrastructure: parsed.data.shareInfrastructure } };
   });
 
@@ -178,40 +173,31 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
     if (!pool) return reply.code(503).send({ error: { code: "unavailable" } });
 
     const params = z.object({ id: z.string().uuid() }).safeParse(request.params);
-    const body = z
-      .object({
-        txAirSecsBefore: z.number().int().min(0).optional(),
-        txAirSecsAfter: z.number().int().min(0).optional(),
-      })
+    const body = sessionInfoSchema.extend({ endedAt: z.string().datetime().optional() })
       .safeParse(request.body ?? {});
 
     if (!params.success || !body.success) {
       return reply.code(400).send({ error: { code: "invalid_payload" } });
     }
 
-    const { rows } = await pool.query(
-      `UPDATE sessions
-          SET ended_at = now(),
-              last_seen_at = now(),
-              tx_air_secs_before = COALESCE($3::bigint, tx_air_secs_before),
-              tx_air_secs_after = COALESCE($4::bigint, tx_air_secs_after),
-              zero_tx_verified = CASE
-                WHEN COALESCE($3::bigint, tx_air_secs_before) IS NOT NULL
-                 AND COALESCE($4::bigint, tx_air_secs_after) IS NOT NULL
-                THEN COALESCE($3::bigint, tx_air_secs_before) = COALESCE($4::bigint, tx_air_secs_after)
-              END
-        WHERE id = $1 AND user_id = $2
-        RETURNING id, tx_air_secs_before, tx_air_secs_after, zero_tx_verified`,
-      [
-        params.data.id,
-        auth.userId,
-        body.data.txAirSecsBefore ?? null,
-        body.data.txAirSecsAfter ?? null,
-      ],
-    );
-
-    if (!rows[0]) return reply.code(404).send({ error: { code: "not_found" } });
-    return rows[0];
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      if (!await currentCapture(db, auth.userId, body.data.generation)) {
+        await db.query("ROLLBACK");
+        return reply.code(409).send({ error: { code: "stale_generation" } });
+      }
+      const row = await saveSession(db, auth.userId, params.data.id, body.data,
+        body.data.endedAt ?? new Date().toISOString());
+      await db.query("COMMIT");
+      if (!row) return reply.code(403).send({ error: { code: "forbidden" } });
+      return row;
+    } catch (error) {
+      await db.query("ROLLBACK");
+      throw error;
+    } finally {
+      db.release();
+    }
   });
 
   app.delete("/api/v1/me/data", { preHandler: authenticate }, async (request, reply) => {
@@ -221,8 +207,8 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query(
-        "UPDATE users SET data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1",
+      const updated = await client.query(
+        "UPDATE users SET share_infrastructure = false, data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1 RETURNING data_generation",
         [auth.userId],
       );
       const deleted: Record<string, number> = {};
@@ -241,7 +227,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
       );
       await client.query("COMMIT");
 
-      return { deleted };
+      return { deleted, generation: updated.rows[0].data_generation };
     } catch (error) {
       await client.query("ROLLBACK");
       request.log.error(error);

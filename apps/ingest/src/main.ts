@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
+import { handle } from "./message.js";
 import pg from "pg";
 import mqtt from "mqtt";
 import { z } from "zod";
-import { envelopeSchema, gridId } from "@coredrive/protocol";
+import { envelopeSchema, gridId, normaliseObservation } from "@coredrive/protocol";
 
 const env = z
   .object({
@@ -67,22 +69,27 @@ const heartbeat = setInterval(() => void flushHeartbeat(), 5000);
 heartbeat.unref();
 void flushHeartbeat();
 
+// Never persist arbitrary packet bytes or coordinates for rejected messages.
+async function quarantine(db: pg.PoolClient, raw: Buffer, reason: string) {
+  const fingerprint = createHash("sha256").update(raw).digest("hex");
+  await db.query("INSERT INTO audit_log (action, detail) VALUES ('ingest_rejected', $1)",
+    [{ fingerprint, reason }]);
+  console.error("ingest: quarantined packet", reason);
+}
+
 async function store(db: pg.PoolClient, raw: Buffer): Promise<void> {
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw.toString("utf8"));
   } catch {
-    return;
+    return quarantine(db, raw, "invalid JSON");
   }
-
   const parsed = envelopeSchema.safeParse(parsedJson);
-  if (!parsed.success) {
-    console.error("ingest: invalid envelope", parsed.error.issues[0]?.message);
-    return;
-  }
-
+  if (!parsed.success) return quarantine(db, raw, "invalid envelope");
   const envelope = parsed.data;
-  const { obs } = envelope;
+  const result = normaliseObservation(envelope.obs, Math.floor(Date.parse(envelope.receivedAt) / 1000));
+  if (!result.ok) return quarantine(db, raw, result.error);
+  const { obs } = result.value;
 
   await db.query("BEGIN");
   try {
@@ -137,11 +144,11 @@ async function store(db: pg.PoolClient, raw: Buffer): Promise<void> {
           id, session_id, user_id, time, lat, lon, grid_id, accuracy_m, snr, rssi,
           route_type, packet_type, hops, hash_size, path_ids, heard_id, sender_key,
           packet_hash, payload_len, channel_hash, low_resolution, ambiguous, raw_frame,
-          source, dedupe_key
+          source, dedupe_key, reception_id, fix_age_ms
        ) VALUES (
           $1, $2, $3, to_timestamp($4), $5, $6, $7, $8, $9, $10,
           $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, false, NULL,
-          $22, $23
+          $22, $23, $24, $25
        )
        ON CONFLICT (dedupe_key, time) DO NOTHING
        RETURNING id`,
@@ -169,6 +176,8 @@ async function store(db: pg.PoolClient, raw: Buffer): Promise<void> {
         obs.hashSize < 2,
         envelope.source,
         envelope.dedupeKey,
+        obs.receptionId ?? null,
+        obs.fixAgeMs ?? null,
       ],
     );
 
@@ -199,7 +208,13 @@ async function store(db: pg.PoolClient, raw: Buffer): Promise<void> {
 async function storeMessage(raw: Buffer): Promise<void> {
   const db = await pool.connect();
   try {
-    await store(db, raw);
+    try {
+      await store(db, raw);
+    } catch (error) {
+      // PostgreSQL class 22 is a data exception, not a connection failure.
+      if (!(error instanceof pg.DatabaseError) || !error.code?.startsWith("22")) throw error;
+      await quarantine(db, raw, error.code);
+    }
   } finally {
     db.release();
   }
@@ -223,20 +238,17 @@ client.handleMessage = (packet, callback) => {
     callback();
     return;
   }
-  if (stopping) return;
+  if (stopping) return callback(new Error("Stopping"));
 
   const payload =
     typeof packet.payload === "string" ? Buffer.from(packet.payload) : packet.payload;
 
-  track(
-    storeMessage(payload).then(
-      () => callback(),
-      (error) => {
-        // No ack on failure: the broker redelivers and dedupe makes retries safe.
-        console.error("ingest: store failed; message left unacknowledged", error);
-      },
-    ),
-  );
+  const stream = client.stream;
+  track(handle(storeMessage(payload), callback, () => {
+    // MQTT.js reconnects after reconnectPeriod with the same persistent ID.
+    console.error("ingest: storage failed; requesting redelivery");
+    if (!stopping && client.stream === stream) stream.destroy();
+  }));
 };
 
 async function shutdown(): Promise<void> {

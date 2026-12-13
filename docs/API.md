@@ -23,7 +23,7 @@ curl -sS -X POST https://wardrive.nemesh.uk/api/v1/auth/login \
 
 ## Ingest
 
-`POST /ingest` accepts one to 200 observations.
+`POST /ingest` accepts one to 200 observations. Generate a new `receptionId` (UUID) per reception and reuse it on retry. `time` is reception time in Unix seconds; `fixAgeMs` is separate (0–5000). Legacy senders without IDs use content-based deduplication. Omit unknown payload lengths; zero is invalid. Encoded paths must fit 64 bytes.
 
 ```bash
 curl -sS -X POST https://wardrive.nemesh.uk/api/v1/ingest \
@@ -48,12 +48,14 @@ curl -sS -X POST https://wardrive.nemesh.uk/api/v1/ingest \
 The server recomputes the heard id from the path and rejects items where the hop count, hash width or heard id disagree. A batch returns `202`:
 
 ```json
-{"accepted":1,"rejected":0,"duplicates":0,"sessionId":"8ba8792e-ef93-47ef-9c45-4bee77c3289d","errors":[]}
+{"accepted":1,"rejected":0,"duplicates":0,"sessionId":"8ba8792e-ef93-47ef-9c45-4bee77c3289d","errors":[],"statuses":["accepted"]}
 ```
 
-Per-item validation failures are counted in `rejected` and listed in `errors`; they do not fail the whole batch.
+Per-item validation failures are counted in `rejected` and listed in `errors`; they do not fail the whole batch. `statuses` has one entry per input, in order: `accepted`, `duplicate` or `rejected`. Every rejection has a zero-based index and message. An invalid envelope returns 400 without acknowledging any rows.
 
 ## Account
+
+Read `generation` from `GET /me` before starting a drive. Keep it unchanged in `session.generation` for ingest and `generation` for noise and finalize. `DELETE /me/data` advances it. A missing value means generation zero, never the current generation. On 409 `stale_generation`, refresh `/me` and discard older work, including quarantined records and pending closes. Never relabel a drive. Finalize accepts session metadata and ISO `startedAt` and `endedAt`, even before the first batch.
 
 | Method | Path | Purpose |
 |---|---|---|

@@ -90,7 +90,9 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
          FROM (
            SELECT DISTINCT ON (id) id, name, node_type, lat, lon, last_heard, source
              FROM repeaters
-            WHERE visibility = 'public'
+            WHERE visibility = 'public' AND EXISTS (
+                SELECT 1 FROM users WHERE users.id = repeaters.owner_id AND users.share_infrastructure
+              )
               AND node_type = 'repeater'
               AND lat IS NOT NULL
               AND lon IS NOT NULL
@@ -122,7 +124,9 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
       `SELECT id, name, node_type, lat, lon, last_heard, source
          FROM repeaters
         WHERE id = $1
-          AND visibility = 'public'
+          AND visibility = 'public' AND EXISTS (
+                SELECT 1 FROM users WHERE users.id = repeaters.owner_id AND users.share_infrastructure
+              )
           AND node_type = 'repeater'
         ORDER BY last_heard DESC NULLS LAST
         LIMIT 1`,
@@ -137,7 +141,9 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
         `SELECT DISTINCT id
            FROM repeaters
           WHERE id LIKE $1 || '%'
-            AND visibility = 'public'
+            AND visibility = 'public' AND EXISTS (
+                SELECT 1 FROM users WHERE users.id = repeaters.owner_id AND users.share_infrastructure
+              )
             AND node_type = 'repeater'
           LIMIT 2`,
         [id],
@@ -153,7 +159,9 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
           `SELECT id, name, node_type, lat, lon, last_heard, source
              FROM repeaters
             WHERE id = $1
-              AND visibility = 'public'
+              AND visibility = 'public' AND EXISTS (
+                SELECT 1 FROM users WHERE users.id = repeaters.owner_id AND users.share_infrastructure
+              )
               AND node_type = 'repeater'
             ORDER BY last_heard DESC NULLS LAST
             LIMIT 1`,

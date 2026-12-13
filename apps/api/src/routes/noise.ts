@@ -2,9 +2,11 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authenticate } from "../auth/authenticate.js";
 import { pool } from "../db/pool.js";
+import { currentCapture } from "../domain/session.js";
 import { gridId } from "@coredrive/protocol";
 
 const bodySchema = z.object({
+  generation: z.number().int().nonnegative().optional(),
   sessionId: z.string().uuid().optional(),
   time: z.number().int().positive(),
   lat: z.number().min(-90).max(90),
@@ -42,27 +44,34 @@ export async function noiseRoutes(app: FastifyInstance): Promise<void> {
       const auth = request.auth!;
       const sample = parsed.data;
 
+      const db = await pool.connect();
       try {
+        await db.query("BEGIN");
+        if (!await currentCapture(db, auth.userId, sample.generation)) {
+          await db.query("ROLLBACK");
+          return reply.code(409).send({ error: { code: "stale_generation" } });
+        }
         // A noise sample can arrive before the first observation batch, so make
         // sure the session row exists. Never attach a sample to someone else's
         // session.
         if (sample.sessionId) {
-          await pool.query(
+          await db.query(
             `INSERT INTO sessions (id, user_id, started_at, last_seen_at)
              VALUES ($1, $2, to_timestamp($3), now())
              ON CONFLICT (id) DO NOTHING`,
             [sample.sessionId, auth.userId, sample.time],
           );
-          const owner = await pool.query<{ user_id: string }>(
+          const owner = await db.query<{ user_id: string }>(
             "SELECT user_id FROM sessions WHERE id = $1",
             [sample.sessionId],
           );
           if (owner.rows[0]?.user_id !== auth.userId) {
+            await db.query("ROLLBACK");
             return reply.code(403).send({ error: { code: "forbidden" } });
           }
         }
 
-        await pool.query(
+        await db.query(
           `INSERT INTO noise_samples (
               user_id, session_id, time, lat, lon, grid_id, accuracy_m,
               noise_floor_dbm, last_rssi, last_snr, tx_air_secs, rx_air_secs
@@ -83,10 +92,14 @@ export async function noiseRoutes(app: FastifyInstance): Promise<void> {
           ],
         );
 
+        await db.query("COMMIT");
         return reply.code(202).send({ accepted: 1 });
       } catch (error) {
+        await db.query("ROLLBACK");
         request.log.error(error);
         return reply.code(500).send({ error: { code: "internal" } });
+      } finally {
+        db.release();
       }
     },
   );

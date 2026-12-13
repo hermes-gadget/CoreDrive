@@ -6,6 +6,6 @@ export interface Transport {
   write(frame: Uint8Array): Promise<void>;
   onData(handler: (frame: Uint8Array) => void): void;
   onDisconnect(handler: () => void): void;
-  onReconnect(handler: () => void): void;
+  onReconnect(handler: () => Promise<void>): void;
   onReconnectFailed(handler: () => void): void;
 }
