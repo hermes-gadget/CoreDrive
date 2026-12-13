@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { ingestRequestSchema, gridId } from "@coredrive/protocol";
+import { batchSchema, observationSchema } from "@coredrive/protocol";
 import { config } from "../config.js";
 import { pool } from "../db/pool.js";
 import { authenticate } from "../auth/authenticate.js";
@@ -41,7 +41,7 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
           .send({ error: { code: "unavailable", message: "Service unavailable" } });
       }
 
-      const parsed = ingestRequestSchema.safeParse(request.body);
+      const parsed = batchSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.code(400).send({
           error: {
@@ -55,15 +55,23 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
       const { session, data } = parsed.data;
       const sessionId = session?.id ?? randomUUID();
       const errors: Array<{ index: number; message: string }> = [];
-      const prepared: Array<{ obs: NormalisedObservation; key: string }> = [];
+      const statuses = data.map(() => "rejected");
+      const prepared: Array<{ index: number; obs: NormalisedObservation; key: string }> = [];
 
       for (const [index, obs] of data.entries()) {
-        const result = normaliseObservation(obs);
+        const row = observationSchema.safeParse(obs);
+        if (!row.success) {
+          const issue = row.error.issues[0]!;
+          errors.push({ index, message: `${issue.path.join(".")}: ${issue.message}` });
+          continue;
+        }
+        const result = normaliseObservation(row.data);
         if (!result.ok) {
           errors.push({ index, message: result.error });
           continue;
         }
         prepared.push({
+          index,
           obs: result.value,
           key: dedupeKey(
             auth.username,
@@ -76,8 +84,8 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
 
       if (prepared.length === 0) {
         ingestItems.inc({ result: "rejected" }, errors.length);
-        return reply.code(400).send({
-          error: { code: "invalid_payload", message: "No valid observations", details: errors },
+        return reply.code(202).send({
+          accepted: 0, rejected: errors.length, duplicates: 0, sessionId, errors, statuses,
         });
       }
 
@@ -174,8 +182,10 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
           );
 
           if (inserted.rowCount === 0) {
+            statuses[item.index] = "duplicate";
             duplicates += 1;
           } else {
+            statuses[item.index] = "accepted";
             accepted += 1;
           }
         }
@@ -193,7 +203,8 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
           rejected: errors.length,
           duplicates,
           sessionId,
-          errors: errors.slice(0, 10),
+          errors,
+          statuses,
         });
       } catch (error) {
         await client.query("ROLLBACK");

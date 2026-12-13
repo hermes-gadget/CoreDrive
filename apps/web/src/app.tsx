@@ -5,7 +5,7 @@ import { CompanionClient } from "./lib/companion.js";
 import { createTransport } from "./lib/createTransport.js";
 import { packetHash, parseFrame } from "./lib/frame.js";
 import { isPhone, watchGps, type Fix } from "./lib/gps.js";
-import { acknowledge, count, enqueue, pending, retryLater } from "./lib/queue.js";
+import { settle, count, enqueue, pending, retryLater } from "./lib/queue.js";
 import type { Transport } from "./lib/transport.js";
 import {
   clearContacts,
@@ -30,11 +30,14 @@ interface Counters {
   frames: number;
   queued: number;
   sent: number;
+  duplicates: number;
+  rejected: number;
+  invalid: number;
   dropped: number;
   lastError: string | null;
 }
 
-const EMPTY: Counters = { frames: 0, queued: 0, sent: 0, dropped: 0, lastError: null };
+const EMPTY: Counters = { frames: 0, queued: 0, sent: 0, duplicates: 0, rejected: 0, invalid: 0, dropped: 0, lastError: null };
 
 /** Coordinates drift while the radio keeps moving, so a stale fix must not be stamped on new packets. */
 const MAX_FIX_AGE_MS = 5_000;
@@ -69,6 +72,7 @@ export function App() {
   const sessionRef = useRef<string | null>(null);
   const ownerRef = useRef<string | null>(null);
   const pendingConnect = useRef<symbol | null>(null);
+  const displayed = useRef<string | null>(null);
   const flushing = useRef(false);
   const noiseBusy = useRef(false);
   const shareRef = useRef(shareRepeaters);
@@ -139,17 +143,18 @@ export function App() {
       // when both the owner and the token are still the ones we selected for.
       if (getSession()?.token !== token || getSession()?.username !== account) return;
 
-      try {
-        const groups = new Map<string, typeof items>();
-        for (const item of items) {
-          const group = groups.get(item.sessionId) ?? [];
-          group.push(item);
-          groups.set(item.sessionId, group);
-        }
-
-        let sent = 0;
-        let rejected = 0;
-        for (const [sessionId, group] of groups) {
+      const groups = new Map<string, typeof items>();
+      for (const item of items) {
+        const group = groups.get(item.sessionId) ?? [];
+        group.push(item);
+        groups.set(item.sessionId, group);
+      }
+      for (const [sessionId, rows] of groups) {
+        const batches = [rows];
+        while (batches.length) {
+          if (getToken() !== token) return;
+          const group = batches.shift()!;
+          const ids = group.map(item => item.id);
           let result;
           try {
             result = await upload(
@@ -166,8 +171,6 @@ export function App() {
               keepalive,
             );
           } catch (error) {
-            // Terminal failures drop only this session group. A revoked token
-            // sends the user back to sign-in without touching the queue.
             if (error instanceof UploadError && error.status === 401) {
               // A later tab may have signed in while this request was pending.
               // Only clear the session that actually failed.
@@ -188,38 +191,28 @@ export function App() {
               setConnected(false);
               return;
             }
-            if (error instanceof UploadError && error.status === 400) {
-              await acknowledge(group.map((item) => item.id));
-              rejected += group.length;
+            if (error instanceof UploadError && (error.status === 400 || error.status === 413)) {
+              if (group.length > 1) {
+                const mid = Math.floor(group.length / 2);
+                batches.unshift(group.slice(0, mid), group.slice(mid));
+                continue;
+              }
+              // An envelope error is not a receipt. Preserve the singleton for inspection.
+              result = { accepted: 0, rejected: 1, duplicates: 0, errors: [{ index: 0, message: error.message }] };
+            } else {
+              await retryLater(ids, 15000);
+              setCounters(c => ({ ...c, lastError: error instanceof Error ? error.message : "Upload failed" }));
               continue;
             }
-            throw error;
           }
-
-          // A 202 can still contain rejected rows. Keep those visible and
-          // acknowledge only what the server accepted or already had.
-          const bad = new Set(result.errors.map((error) => error.index));
-          const accepted = group.filter((_, index) => !bad.has(index));
-          const rejectedItems = group.filter((_, index) => bad.has(index));
-          // Terminal validation failures are dropped so they cannot trap valid
-          // observations in the same batch forever.
-          await acknowledge([...accepted, ...rejectedItems].map((item) => item.id));
-          sent += accepted.length;
-          rejected += result.rejected;
+          await settle(ids, result.errors);
+          if (displayed.current === sessionId) {
+            const receipt = result;
+            setCounters(c => ({ ...c, sent: c.sent + receipt.accepted,
+              duplicates: c.duplicates + receipt.duplicates, rejected: c.rejected + receipt.rejected,
+              lastError: receipt.errors[0]?.message ?? c.lastError }));
+          }
         }
-
-        setCounters((current) => ({
-          ...current,
-          sent: current.sent + sent,
-          queued: Math.max(0, current.queued - sent - rejected),
-          lastError: rejected > 0 ? `${rejected} observations rejected` : null,
-        }));
-      } catch (uploadError) {
-        await retryLater(items.map((item) => item.id), 15000);
-        setCounters((current) => ({
-          ...current,
-          lastError: uploadError instanceof Error ? uploadError.message : "Upload failed",
-        }));
       }
     } catch (queueError) {
       setCounters((current) => ({
@@ -301,7 +294,7 @@ export function App() {
     const position = fixRef.current;
     const sessionId = sessionRef.current;
     const account = ownerRef.current;
-    if (!parsed) return drop();
+    if (!parsed) return setCounters(c => ({ ...c, invalid: c.invalid + 1 }));
     if (!position || !sessionId || !account) return drop();
     if (getUsername() !== account) return drop();
     if (position.accuracy > MAX_FIX_ACCURACY_M) return drop();
@@ -475,6 +468,7 @@ export function App() {
     }
 
     sessionRef.current = crypto.randomUUID();
+    displayed.current = sessionRef.current;
     ownerRef.current = username;
     liveRef.current = true;
     setCounters(EMPTY);
@@ -657,7 +651,7 @@ export function App() {
           <div className="stats">
             <div>
               <span className="stat-value">{counters.queued}</span>
-              <span className="stat-label">queued</span>
+              <span className="stat-label">account queue</span>
             </div>
             <div>
               <span className="stat-value">{counters.sent}</span>
@@ -688,8 +682,10 @@ export function App() {
           <p className="eyebrow">session</p>
           <h1>{counters.frames} packets logged.</h1>
           <p className="lede">
-            {counters.sent} uploaded, {counters.queued} still queued. The queue keeps retrying.
+            {counters.sent} uploaded, {counters.duplicates} duplicates, {counters.rejected} quarantined,
+            {" "}{counters.invalid} unreadable. Account queue: {counters.queued}.
           </p>
+          {counters.lastError && <p className="error">{counters.lastError}</p>}
           {counters.dropped > 0 && (
             <p className="meta">
               {counters.dropped} frames dropped because the GPS fix was missing, stale or too

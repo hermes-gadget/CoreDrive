@@ -7,6 +7,7 @@ export interface QueueItem {
   username: string;
   sessionId: string;
   obs: Observation;
+  quarantine?: string;
   attempts: number;
   nextAttemptAt: number;
 }
@@ -50,15 +51,23 @@ export async function pending(username: string, limit = 100): Promise<QueueItem[
   const all = (await (await db()).getAll(STORE)) as QueueItem[];
   const now = Date.now();
   return all
-    .filter((item) => item.username === username && item.nextAttemptAt <= now)
+    .filter((item) => item.username === username && !item.quarantine && item.nextAttemptAt <= now)
     .sort((a, b) => a.obs.time - b.obs.time || a.attempts - b.attempts)
     .slice(0, limit);
 }
 
-export async function acknowledge(ids: string[]): Promise<void> {
+export async function settle(ids: string[], errors: Array<{ index: number; message: string }>): Promise<void> {
   const database = await db();
   const tx = database.transaction(STORE, "readwrite");
-  await Promise.all(ids.map((id) => tx.store.delete(id)));
+  const reasons = new Map(errors.map(e => [e.index, e.message]));
+  for (const [index, id] of ids.entries()) {
+    const reason = reasons.get(index);
+    if (!reason) await tx.store.delete(id);
+    else {
+      const row = await tx.store.get(id);
+      if (row) await tx.store.put({ ...row, quarantine: reason });
+    }
+  }
   await tx.done;
 }
 
@@ -81,5 +90,5 @@ export async function retryLater(ids: string[], baseDelayMs: number): Promise<vo
 
 export async function count(username: string): Promise<number> {
   const all = (await (await db()).getAll(STORE)) as QueueItem[];
-  return all.filter((item) => item.username === username).length;
+  return all.filter((item) => item.username === username && !item.quarantine).length;
 }

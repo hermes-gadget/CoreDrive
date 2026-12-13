@@ -22,6 +22,8 @@ export interface SessionInfo {
 }
 
 export interface UploadResult {
+  statuses: ("accepted" | "duplicate" | "rejected")[];
+  sessionId: string;
   accepted: number;
   rejected: number;
   duplicates: number;
@@ -252,5 +254,18 @@ export async function upload(
     throw new UploadError(`Upload failed (${response.status})`, response.status);
   }
 
-  return (await response.json()) as UploadResult;
+  const result = (await response.json()) as UploadResult;
+  const { statuses, errors, accepted, duplicates, rejected } = result;
+  if (response.status !== 202 || result.sessionId !== session.id ||
+      !Array.isArray(statuses) || statuses.length !== observations.length ||
+      statuses.filter(s => s === "accepted").length !== accepted ||
+      statuses.filter(s => s === "duplicate").length !== duplicates ||
+      statuses.filter(s => s === "rejected").length !== rejected ||
+      accepted + duplicates + rejected !== observations.length ||
+      !Array.isArray(errors) || errors.length !== rejected ||
+      new Set(errors.map(e => e.index)).size !== rejected ||
+      errors.some(e => !Number.isInteger(e.index) || statuses[e.index] !== "rejected" || !e.message)) {
+    throw new Error("Incomplete upload receipt; kept the observations");
+  }
+  return result;
 }

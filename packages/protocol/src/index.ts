@@ -39,6 +39,8 @@ export const ingestRequestSchema = z.object({
   data: z.array(observationSchema).min(1).max(200),
 });
 
+export const batchSchema = ingestRequestSchema.extend({ data: z.array(z.unknown()).min(1).max(200) });
+
 export type Observation = z.infer<typeof observationSchema>;
 export type SessionInfo = z.infer<typeof sessionInfoSchema>;
 export type IngestRequest = z.infer<typeof ingestRequestSchema>;

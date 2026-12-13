@@ -48,10 +48,10 @@ curl -sS -X POST https://wardrive.nemesh.uk/api/v1/ingest \
 The server recomputes the heard id from the path and rejects items where the hop count, hash width or heard id disagree. A batch returns `202`:
 
 ```json
-{"accepted":1,"rejected":0,"duplicates":0,"sessionId":"8ba8792e-ef93-47ef-9c45-4bee77c3289d","errors":[]}
+{"accepted":1,"rejected":0,"duplicates":0,"sessionId":"8ba8792e-ef93-47ef-9c45-4bee77c3289d","errors":[],"statuses":["accepted"]}
 ```
 
-Per-item validation failures are counted in `rejected` and listed in `errors`; they do not fail the whole batch.
+Per-item validation failures are counted in `rejected` and listed in `errors`; they do not fail the whole batch. `statuses` has one entry per input, in order: `accepted`, `duplicate` or `rejected`. Every rejection has a zero-based index and message. An invalid envelope returns 400 without acknowledging any rows.
 
 ## Account
 

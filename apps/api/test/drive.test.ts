@@ -1,0 +1,33 @@
+import Fastify from "fastify";
+import { expect, it, vi } from "vitest";
+import { ingestRoutes } from "../src/routes/ingest.js";
+import { meRoutes } from "../src/routes/me.js";
+import { registryRoutes } from "../src/routes/registry.js";
+
+const { query } = vi.hoisted(() => ({ query: vi.fn() }));
+vi.mock("../src/db/pool.js", () => ({ pool: { query, connect: async () => ({ query, release() {} }) } }));
+vi.mock("../src/auth/authenticate.js", () => ({ authenticate: async (req: any) => {
+  req.auth = { username: "driver", userId: "driver" };
+} }));
+
+const app = Fastify();
+app.register(ingestRoutes).register(meRoutes).register(registryRoutes);
+const obs = { type: "OBS", time: Math.floor(Date.now()/1000), lat: 1, lon: 1,
+  routeType: 1, packetType: 5, hops: 0, hashSize: 1, path: [], packetHash: "abcd" };
+const id = "37d471bb-3df5-4f21-a036-d23db7db12ec";
+function setup(generation = 0) {
+  query.mockReset().mockImplementation(async (sql: string) => ({
+    rows: sql.includes("users") ? [{ data_generation: generation }] : [{ user_id: "driver", id }],
+    rowCount: 1,
+  }));
+}
+const statements = () => query.mock.calls.map(([sql]) => sql).join("\n");
+it("isolates schema and semantic failures without truncating results", async () => {
+  setup();
+  const data = [obs, ...Array(11).fill({ ...obs, rssi: -170 }), { ...obs, hops: 3 }, obs];
+  const res = await app.inject({ method: "POST", url: "/api/v1/ingest", payload: { data } });
+  expect(res.statusCode).toBe(202);
+  expect(res.json().errors.map((e: any) => e.index)).toEqual(Array.from({length:12}, (_, i) => i+1));
+  expect(res.json().statuses).toEqual(["accepted", ...Array(12).fill("rejected"), "accepted"]);
+  expect(statements().match(/INSERT INTO ingest_outbox/g)).toHaveLength(2);
+});
