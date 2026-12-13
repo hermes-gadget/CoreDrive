@@ -70,6 +70,7 @@ export async function syncContacts(contacts: ContactPush[], token = getToken()):
 }
 
 export interface NoiseSample {
+  generation: number;
   sessionId?: string;
   time: number;
   lat: number;
@@ -256,4 +257,14 @@ export async function upload(
     throw new Error("Incomplete upload receipt; kept the observations");
   }
   return result;
+}
+export async function accountState(token: string, remove = false) {
+  const response = await fetch(remove ? "/api/v1/me/data" : "/api/v1/me", {
+    method: remove ? "DELETE" : "GET", cache: "no-store",
+    headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new UploadError(`Account request failed (${response.status})`, response.status);
+  const body = await response.json();
+  if (!Number.isSafeInteger(body.generation) || body.generation < 0) throw new Error("Missing account generation");
+  return { generation: body.generation as number, sharing: body.settings?.shareInfrastructure === true };
 }

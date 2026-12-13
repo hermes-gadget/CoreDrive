@@ -27,6 +27,7 @@ export const observationSchema = z.object({
 });
 
 export const sessionInfoSchema = z.object({
+  generation: z.number().int().nonnegative().optional(),
   startedAt: z.string().datetime().optional(),
   id: z.string().uuid().optional(),
   client: z.string().max(64).optional(),

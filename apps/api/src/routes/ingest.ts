@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { batchSchema, observationSchema } from "@coredrive/protocol";
-import { saveSession } from "../domain/session.js";
+import { currentCapture, saveSession } from "../domain/session.js";
 import { config } from "../config.js";
 import { pool } from "../db/pool.js";
 import { authenticate } from "../auth/authenticate.js";
@@ -94,15 +94,12 @@ export async function ingestRoutes(app: FastifyInstance): Promise<void> {
       try {
         await client.query("BEGIN");
 
-        const userUpsert = await client.query<{ data_generation: number }>(
-          `INSERT INTO users (username, last_seen)
-           VALUES ($1, now())
-           ON CONFLICT (username) DO UPDATE SET last_seen = now()
-           RETURNING data_generation`,
-          [auth.username],
-        );
-        const generation = userUpsert.rows[0]?.data_generation ?? 0;
-
+        const generation = session?.generation ?? 0;
+        if (!await currentCapture(client, auth.userId, generation)) {
+          await client.query("ROLLBACK");
+          return reply.code(409).send({ error: { code: "stale_generation" } });
+        }
+        await client.query("UPDATE users SET last_seen = now() WHERE id = $1", [auth.userId]);
         if (!await saveSession(client, auth.userId, sessionId, session ?? {})) {
           await client.query("ROLLBACK");
           return reply

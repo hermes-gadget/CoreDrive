@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { saveSession } from "../domain/session.js";
+import { currentCapture, saveSession } from "../domain/session.js";
 import { sessionInfoSchema } from "@coredrive/protocol";
 import { z } from "zod";
 import { pool } from "../db/pool.js";
@@ -21,6 +21,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
          (SELECT count(*)::int FROM sessions WHERE user_id = $1) AS sessions,
          (SELECT count(*)::int FROM observations WHERE user_id = $1) AS observations,
          (SELECT max(time) FROM observations WHERE user_id = $1) AS last_observation,
+         (SELECT data_generation FROM users WHERE id = $1) AS generation,
          (SELECT share_infrastructure FROM users WHERE id = $1) AS share_infrastructure`,
       [auth.userId],
     );
@@ -32,6 +33,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
         observations: rows[0].observations,
         last_observation: rows[0].last_observation,
       },
+      generation: rows[0].generation,
       settings: { shareInfrastructure: rows[0].share_infrastructure ?? false },
     };
   });
@@ -189,10 +191,19 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
 
     const db = await pool.connect();
     try {
+      await db.query("BEGIN");
+      if (!await currentCapture(db, auth.userId, body.data.generation)) {
+        await db.query("ROLLBACK");
+        return reply.code(409).send({ error: { code: "stale_generation" } });
+      }
       const row = await saveSession(db, auth.userId, params.data.id, body.data,
         body.data.endedAt ?? new Date().toISOString());
+      await db.query("COMMIT");
       if (!row) return reply.code(403).send({ error: { code: "forbidden" } });
       return row;
+    } catch (error) {
+      await db.query("ROLLBACK");
+      throw error;
     } finally {
       db.release();
     }
@@ -205,8 +216,8 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query(
-        "UPDATE users SET data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1",
+      const updated = await client.query(
+        "UPDATE users SET data_deleted_at = now(), data_generation = data_generation + 1 WHERE id = $1 RETURNING data_generation",
         [auth.userId],
       );
       const deleted: Record<string, number> = {};
@@ -225,7 +236,7 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
       );
       await client.query("COMMIT");
 
-      return { deleted };
+      return { deleted, generation: updated.rows[0].data_generation };
     } catch (error) {
       await client.query("ROLLBACK");
       request.log.error(error);

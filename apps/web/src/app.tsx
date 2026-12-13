@@ -5,9 +5,10 @@ import { CompanionClient } from "./lib/companion.js";
 import { createTransport } from "./lib/createTransport.js";
 import { packetHash, parseFrame } from "./lib/frame.js";
 import { isPhone, watchGps, type Fix } from "./lib/gps.js";
-import { type Drive, closeDrive, closing, closed, settle, count, enqueue, pending, retryLater } from "./lib/queue.js";
+import { reconcile, type Drive, closeDrive, closing, closed, settle, count, enqueue, pending, retryLater } from "./lib/queue.js";
 import type { Transport } from "./lib/transport.js";
 import {
+  accountState,
   clearContacts,
   clearSession,
   finalizeSession,
@@ -127,11 +128,59 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [username]);
 
+  const [profile, setProfile] = useState<{ token: string; generation: number } | null>(null);
+  const [notice, setNotice] = useState("");
+  const refresh = useCallback(async (remove = false) => {
+    const snapshot = getSession();
+    if (!snapshot) return;
+    const { token, username: owner } = snapshot;
+    try {
+      const state = await accountState(token, remove);
+      const discarded = await reconcile(owner, state.generation);
+      if (getToken() !== token) return;
+      if (remove || discarded) setNotice(`Account data deleted. Removed ${discarded} queued observations.`);
+      if (drive.current && liveRef.current && drive.current.generation < state.generation) {
+        liveRef.current = ready.current = false;
+        sessionRef.current = ownerRef.current = null;
+        client.current?.disconnect();
+        transport.current?.disconnect();
+        client.current = transport.current = null;
+        setConnected(false);
+        setRecovering(false);
+        setStage("radio");
+        setError("Account data deleted. Start a new drive.");
+      }
+      setProfile({ token, generation: state.generation });
+    } catch (err) {
+      if (getToken() !== token) return;
+      if (err instanceof UploadError && err.status === 401) {
+        clearSession();
+        window.location.reload();
+        return;
+      }
+      setError(remove ? "Could not confirm deletion. Check your connection and retry." : "Could not refresh account settings.");
+    }
+  }, []);
+  const accountToken = getToken();
+  useEffect(() => {
+    setProfile(null);
+    setNotice("");
+    if (!accountToken) return;
+    const sync = () => void refresh();
+    sync();
+    window.addEventListener("online", sync);
+    const timer = window.setInterval(sync, 60000);
+    return () => {
+      window.removeEventListener("online", sync);
+      window.clearInterval(timer);
+    };
+  }, [accountToken, refresh]);
+
   const flush = useCallback(async (keepalive = false) => {
     if (flushing.current) return;
 
     const snapshot = getSession();
-    if (!snapshot) return;
+    if (!snapshot || snapshot.token !== profile?.token) return;
     const account = snapshot.username;
     const token = snapshot.token;
 
@@ -143,6 +192,7 @@ export function App() {
           await finalizeSession(job.session, token);
           await closed(job.session.id);
         } catch (err) {
+          if (err instanceof UploadError && err.status === 409) return await refresh();
           setCounters(c => ({ ...c, lastError: err instanceof Error ? err.message : "Drive close pending" }));
           break;
         }
@@ -175,6 +225,7 @@ export function App() {
               keepalive,
             );
           } catch (error) {
+            if (error instanceof UploadError && error.status === 409) return await refresh();
             if (error instanceof UploadError && error.status === 401) {
               // A later tab may have signed in while this request was pending.
               // Only clear the session that actually failed.
@@ -226,7 +277,7 @@ export function App() {
     } finally {
       flushing.current = false;
     }
-  }, []);
+  }, [profile, refresh]);
 
   // Uploading is owned by the queue, not by the radio: it keeps draining while a
   // session runs, after Stop, on the summary screen, and after a reload.
@@ -268,6 +319,7 @@ export function App() {
         await postNoise(
           {
             sessionId,
+            generation: drive.current!.generation,
             time: Math.floor(position.time / 1000),
             lat: position.lat,
             lon: position.lon,
@@ -465,12 +517,12 @@ export function App() {
   async function start() {
     const active = client.current;
     const token = getToken();
-    if (!active || !token || !connected || !username) return;
+    if (!active || !token || !connected || !username || profile?.token !== token) return;
     setBusy(true);
     setError(null);
     drive.current = null;
     setZeroTx(null);
-    const session: Drive = { id: crypto.randomUUID(), client: "pwa", appVersion: "0.1.0",
+    const session: Drive = { generation: profile.generation, id: crypto.randomUUID(), client: "pwa", appVersion: "0.1.0",
       startedAt: new Date().toISOString(), device: transport.current!.name };
     try {
       session.txAirSecsBefore = (await active.radioStats()).txAirSecs;
@@ -558,6 +610,7 @@ export function App() {
         <span className="pill">{stage === "live" ? (connected ? "listening" : "paused") : "passive only"}</span>
       </header>
 
+      {notice && <p role="status">{notice}</p>}
       {stage === "gate" && (
         <section className="panel">
           <p className="eyebrow">phone tool</p>
@@ -632,7 +685,7 @@ export function App() {
           ) : (
             <>
               <p className="mono">{deviceName}</p>
-              <button onClick={() => void start()} disabled={busy}>
+              <button onClick={() => void start()} disabled={busy || profile?.token !== accountToken}>
                 {busy ? "Checking radio…" : "Start listening"}
               </button>
             </>
@@ -646,6 +699,11 @@ export function App() {
           )}
           {error && <p className="error">{error}</p>}
           {gpsError && <p className="error">{gpsError}</p>}
+          {!connected && !recovering && <button className="link" disabled={busy} onClick={() => {
+            if (!window.confirm("Delete your drives, queued observations, noise samples and published repeaters? This cannot be undone.")) return;
+            setBusy(true);
+            void refresh(true).finally(() => setBusy(false));
+          }}>Delete my drive data</button>}
           <button className="link" onClick={() => void signOut()}>
             Sign out
           </button>

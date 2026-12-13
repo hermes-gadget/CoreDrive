@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import { expect, it, vi } from "vitest";
 import { ingestRoutes } from "../src/routes/ingest.js";
+import { noiseRoutes } from "../src/routes/noise.js";
 import { meRoutes } from "../src/routes/me.js";
 import { registryRoutes } from "../src/routes/registry.js";
 
@@ -11,7 +12,7 @@ vi.mock("../src/auth/authenticate.js", () => ({ authenticate: async (req: any) =
 } }));
 
 const app = Fastify();
-app.register(ingestRoutes).register(meRoutes).register(registryRoutes);
+app.register(noiseRoutes).register(ingestRoutes).register(meRoutes).register(registryRoutes);
 const obs = { type: "OBS", time: Math.floor(Date.now()/1000), lat: 1, lon: 1,
   routeType: 1, packetType: 5, hops: 0, hashSize: 1, path: [], packetHash: "abcd" };
 const id = "37d471bb-3df5-4f21-a036-d23db7db12ec";
@@ -41,4 +42,16 @@ it("closes an offline drive before its first upload and protects finalized evide
   setup();
   await app.inject({ method: "POST", url: "/api/v1/ingest", payload: { session: { id }, data: [obs] } });
   expect(statements()).toContain("sessions.ended_at IS NOT NULL");
+});
+it.each([undefined, 0, 1])("refuses legacy or stale capture generation %s after deletion", async generation => {
+  setup(2);
+  for (const [url, payload] of [
+    ["/api/v1/ingest", { data: [obs], session: { id, generation } }],
+    [`/api/v1/sessions/${id}/finalize`, { generation }],
+    ["/api/v1/noise", { generation, time: obs.time, lat: 1, lon: 1 }],
+  ] as const) {
+    const response = await app.inject({ method: "POST", url, payload });
+    expect(response.statusCode).toBe(409);
+    expect(statements()).not.toMatch(/INSERT INTO (sessions|noise_samples|ingest_outbox)/);
+  }
 });

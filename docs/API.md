@@ -55,6 +55,8 @@ Per-item validation failures are counted in `rejected` and listed in `errors`; t
 
 ## Account
 
+Read `generation` from `GET /me` before starting a drive. Keep it unchanged in `session.generation` for ingest and `generation` for noise and finalize. `DELETE /me/data` advances it. A missing value means generation zero, never the current generation. On 409 `stale_generation`, refresh `/me` and discard older work, including quarantined records and pending closes. Never relabel a drive. Finalize accepts session metadata and ISO `startedAt` and `endedAt`, even before the first batch.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/me` | username and counts |
